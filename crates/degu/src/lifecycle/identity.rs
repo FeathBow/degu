@@ -219,6 +219,10 @@ fn rename_exclusive<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
     destination: &Path,
 ) -> io::Result<()> {
     use rustix::io::Errno;
+    #[cfg(debug_assertions)]
+    if std::env::var_os("DEGU_INTEGRATION_TEST_RENAME_CLAIMS").is_some() {
+        return rename_by_claiming(source_dir, source, destination_dir, destination);
+    }
     match rustix::fs::renameat_with(
         &source_dir,
         source,

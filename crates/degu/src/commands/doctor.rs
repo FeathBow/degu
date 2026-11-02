@@ -562,6 +562,21 @@ fn backend_name(backend: CertifiedLocalBackend) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn path_based_is_ready() {
+        let report = super::DoctorReport::path_based(&super::StoreActivationError::NoAuthority {
+            system: "/system".into(),
+            self_managed: "/self".into(),
+        });
+        assert!(report.status.is_ready());
+        assert_eq!(report.status.as_str(), "path_based");
+        assert!(report.remediation.is_none());
+        assert_eq!(
+            report.self_managed_path.as_deref(),
+            Some(std::path::Path::new("/self"))
+        );
+    }
+
     use super::*;
     use std::path::Path;
 

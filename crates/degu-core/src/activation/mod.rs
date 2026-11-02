@@ -78,7 +78,7 @@ pub use selection::{
     ActivationAuthorityMode, AuthorityClaimPublicationState, CurrentEuidAuthorityReadiness,
     SelfAuthorityInitializationError, SelfAuthorityInitializationOutcome,
     SelfAuthorityInitializationPostProvisionError, WalRoomInspectionError,
-    activate_current_euid_store, check_current_euid_authority_readiness,
+    activate_current_euid_store, anchor_chain_unsupported, check_current_euid_authority_readiness,
     check_current_euid_mutation_readiness, current_euid_system_authority, current_euid_wal_room,
     initialize_current_euid_self_authority,
 };
@@ -356,9 +356,11 @@ pub enum MutationStoreActivation {
 /// Opaque proof that every authenticated candidate is record-empty and the
 /// desired backend is explicitly unsupported. Retaining it keeps both selector
 /// locks held, so no competing authority can activate while the legacy
-/// lifecycle is in progress.
+/// lifecycle is in progress. It holds nothing where no candidate exists and the
+/// self-managed anchor's own path is outside the certified set: there no anchor
+/// was ever possible, so no store can have been activated through one.
 pub struct UnsupportedNeverActivatedLease {
-    _authorities: AuthorityLease,
+    _authorities: Option<AuthorityLease>,
 }
 
 #[cfg(test)]
@@ -433,10 +435,10 @@ where
                     }
                     Ok(MutationStoreActivation::UnsupportedNeverActivated(
                         UnsupportedNeverActivatedLease {
-                            _authorities: AuthorityLease {
+                            _authorities: Some(AuthorityLease {
                                 _selected: authority,
                                 _peer: peer.map(|candidate| candidate.authority),
-                            },
+                            }),
                         },
                     ))
                 }

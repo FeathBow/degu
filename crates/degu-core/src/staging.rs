@@ -181,10 +181,25 @@ pub fn forward_filesystem_id(fd: &OwnedFd) -> io::Result<String> {
 
 /// Derives the held mount identity used to keep per-mount trash discovery from
 /// crossing bind or nested mount boundaries that share a device number.
+///
+/// Routing needs only the mount, so Linux asks for only that. A strong identity
+/// also wants a birth time, which NFS does not report.
 pub fn forward_mount_id(fd: &OwnedFd) -> io::Result<u64> {
-    crate::staging::recovery::strong_identity_fd(fd)
-        .map(|identity| identity.mount_id())
-        .map_err(|error| io::Error::other(error.to_string()))
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, StatxFlags, statx};
+        let stat = statx(fd, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?;
+        if !StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::MNT_ID) {
+            return Err(io::Error::other("statx did not report a mount id"));
+        }
+        Ok(stat.stx_mnt_id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::staging::recovery::strong_identity_fd(fd)
+            .map(|identity| identity.mount_id())
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
 }
 
 /// Result of comparing a named directory with WAL-held strong identity.

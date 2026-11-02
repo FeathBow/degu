@@ -706,10 +706,35 @@ fn production_authority_selection_with(
 pub fn activate_current_euid_store(
     desired_store: &Path,
 ) -> Result<MutationStoreActivation, StoreActivationError> {
-    activate_authority_selection_with_probe(
-        production_authority_selection()?,
-        desired_store,
-        probe_desired_store_support,
+    let selection = match production_authority_selection() {
+        Err(StoreActivationError::NoAuthority { .. }) if anchor_chain_unsupported() => {
+            return Ok(MutationStoreActivation::UnsupportedNeverActivated(
+                UnsupportedNeverActivatedLease { _authorities: None },
+            ));
+        }
+        selection => selection?,
+    };
+    activate_authority_selection_with_probe(selection, desired_store, probe_desired_store_support)
+}
+
+/// Whether the self-managed anchor could never be created, because a directory on
+/// the way to it is positively outside the certified filesystems: a home on NFS or
+/// Lustre, or an overlay root. Only that definite answer counts. An ancestor that
+/// could not be inspected, or a chain that merely does not exist yet, is not one.
+pub fn anchor_chain_unsupported() -> bool {
+    let Ok(locator) = ActivationAnchorLocator::for_current_euid_self() else {
+        return false;
+    };
+    chain_refused_backend(&crate::seal::store::open_authenticated_parent(
+        locator.as_path(),
+    ))
+}
+
+fn chain_refused_backend<T>(opened: &Result<T, StoreError>) -> bool {
+    matches!(
+        opened,
+        Err(StoreError::UnsafeDirectory { reason, .. })
+            if *reason == crate::seal::store::DIRECTORY_UNSUPPORTED_BACKEND_REASON
     )
 }
 
@@ -785,4 +810,41 @@ where
         on_selected_published,
     )?;
     Ok(expected)
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+
+    fn refused(reason: &'static str) -> Result<(), StoreError> {
+        Err(StoreError::UnsafeDirectory {
+            path: "/".into(),
+            reason,
+        })
+    }
+
+    #[test]
+    fn unsupported_backend_refuses() {
+        assert!(chain_refused_backend(&refused(
+            crate::seal::store::DIRECTORY_UNSUPPORTED_BACKEND_REASON
+        )));
+    }
+
+    // Everything else keeps the anchor possible, or at least not ruled out, so it
+    // must not open the path-based route: an unsafe or unreadable chain has to
+    // stay an error the reader sees.
+    #[test]
+    fn other_failures_keep_anchor() {
+        assert!(!chain_refused_backend(&Ok(())));
+        assert!(!chain_refused_backend(&refused(
+            crate::seal::store::DIRECTORY_ACL_PRESENT_REASON
+        )));
+        assert!(!chain_refused_backend(&refused(
+            crate::seal::store::DIRECTORY_BACKEND_MISMATCH_REASON
+        )));
+        assert!(!chain_refused_backend::<()>(&Err(StoreError::Io {
+            path: "/".into(),
+            source: std::io::Error::from_raw_os_error(libc::EACCES),
+        })));
+    }
 }

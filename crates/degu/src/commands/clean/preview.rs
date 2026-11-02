@@ -51,6 +51,9 @@ pub(super) enum PreviewStagingStatus {
         category: &'static str,
         reason: String,
     },
+    /// The source is on a filesystem degu cannot seal, so a clean moves it by
+    /// path, with the operation log to restore from. There is nothing to assess.
+    PathBased,
     SealedPathUnavailable {
         kind: &'static str,
         category: &'static str,
@@ -93,6 +96,7 @@ pub(crate) fn plan_assessment(
                 .ok()
                 .and_then(|shapes| WalCost::of(shapes, Some(tree))),
         ),
+        PreviewStagingStatus::PathBased => PlanAssessment::Admitted(None),
         PreviewStagingStatus::Blocked { reason, .. }
         | PreviewStagingStatus::WalFull { reason, .. }
         | PreviewStagingStatus::DeferredUntilExecutionSeal { reason, .. }
@@ -148,8 +152,17 @@ impl PreviewStagingAssessment {
         &self.path
     }
 
+    /// Whether a clean would move this location: its tree passed assessment, or
+    /// it moves by path and has none to pass.
     pub(super) fn is_tree_policy_assessed(&self) -> bool {
-        matches!(self.status, PreviewStagingStatus::TreePolicyAssessed { .. })
+        matches!(
+            self.status,
+            PreviewStagingStatus::TreePolicyAssessed { .. } | PreviewStagingStatus::PathBased
+        )
+    }
+
+    pub(super) fn is_path_based(&self) -> bool {
+        matches!(self.status, PreviewStagingStatus::PathBased)
     }
 
     pub(super) fn has_internal_hard_links(&self) -> bool {
@@ -198,7 +211,9 @@ impl PreviewStagingAssessment {
 
     pub(super) fn reason(&self) -> Option<&str> {
         match &self.status {
-            PreviewStagingStatus::TreePolicyAssessed { .. } => None,
+            PreviewStagingStatus::TreePolicyAssessed { .. } | PreviewStagingStatus::PathBased => {
+                None
+            }
             PreviewStagingStatus::Blocked { reason, .. }
             | PreviewStagingStatus::WalFull { reason, .. }
             | PreviewStagingStatus::DeferredUntilExecutionSeal { reason, .. }
@@ -295,6 +310,10 @@ impl PreviewStagingAssessment {
                 "kind": kind,
                 "category": category,
                 "reason": reason,
+            }),
+            PreviewStagingStatus::PathBased => serde_json::json!({
+                "path": path,
+                "status": "path_based",
             }),
             PreviewStagingStatus::SealedPathUnavailable {
                 kind,
@@ -425,6 +444,9 @@ fn assess_path(path: &Path) -> PreviewStagingStatus {
             "race_or_io",
             &format!("failed to hold sealed staging source parent: {error}"),
         ),
+        Err(ProbeFailure::Certification(
+            CertificationError::UnsupportedFilesystem | CertificationError::UnsupportedPlatform,
+        )) => PreviewStagingStatus::PathBased,
         Err(ProbeFailure::Certification(error)) => certification_unavailable(error),
         Err(ProbeFailure::NameTooLong) => PreviewStagingStatus::Blocked {
             kind: "trash_name_too_long",
@@ -620,6 +642,7 @@ pub(super) fn apply_wal_room(
             PreviewStagingStatus::Blocked { .. }
             | PreviewStagingStatus::DeferredUntilExecutionSeal { .. } => None,
             PreviewStagingStatus::WalFull { .. }
+            | PreviewStagingStatus::PathBased
             | PreviewStagingStatus::SealedPathUnavailable { .. } => continue,
         };
         let Some(cost) = shapes_of(finding).and_then(|shapes| WalCost::of(shapes, tree)) else {

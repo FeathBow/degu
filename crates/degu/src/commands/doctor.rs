@@ -18,6 +18,7 @@ const CHECK_ID: &str = "account_readiness";
 #[serde(rename_all = "snake_case")]
 enum ReadinessStatus {
     Ready,
+    PathBased,
     Missing,
     SplitAuthority,
     RecoveryRequired,
@@ -28,12 +29,13 @@ enum ReadinessStatus {
 
 impl ReadinessStatus {
     fn is_ready(self) -> bool {
-        self == Self::Ready
+        matches!(self, Self::Ready | Self::PathBased)
     }
 
     fn as_str(self) -> &'static str {
         match self {
             Self::Ready => "ready",
+            Self::PathBased => "path_based",
             Self::Missing => "missing",
             Self::SplitAuthority => "split_authority",
             Self::RecoveryRequired => "recovery_required",
@@ -134,6 +136,19 @@ impl DoctorReport {
         }
     }
 
+    /// This account's anchor path is on a filesystem that cannot hold one, so no
+    /// setup could change anything and there is nothing to fix.
+    fn path_based(error: &StoreActivationError) -> Self {
+        Self {
+            status: ReadinessStatus::PathBased,
+            reason: Some(
+                "this account's home is on a filesystem outside ext4, XFS and APFS, so clean stages by path instead of sealing; undo restores from the operation log and no setup is needed",
+            ),
+            remediation: None,
+            ..Self::failed(error)
+        }
+    }
+
     fn failed(error: &StoreActivationError) -> Self {
         let classification = classify_error(error);
         Self {
@@ -160,6 +175,11 @@ impl DoctorReport {
 pub(crate) fn run(json: bool) -> Result<()> {
     let report = match check_current_euid_authority_readiness() {
         Ok(readiness) => DoctorReport::from_readiness(readiness),
+        Err(error @ StoreActivationError::NoAuthority { .. })
+            if degu_core::activation::anchor_chain_unsupported() =>
+        {
+            DoctorReport::path_based(&error)
+        }
         Err(error) => DoctorReport::failed(&error),
     };
     finish_report(&report, print_report(&report, json))

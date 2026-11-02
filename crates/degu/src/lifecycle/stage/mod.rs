@@ -31,6 +31,13 @@ pub(crate) fn execute_clean(
     sealed_staging: Option<&mut degu_core::staging::ReadyStagingEngine>,
 ) -> anyhow::Result<Vec<CleanExecution>> {
     let reclamation_id = reclamation_id();
+    let by_path = CleanRun {
+        ctx,
+        log: OperationLog::new(ctx),
+        reclamation_id: reclamation_id.clone(),
+        purge,
+        recheck,
+    };
     if let Some(engine) = sealed_staging {
         let mut run = production::ProductionRun {
             ctx,
@@ -60,6 +67,10 @@ pub(crate) fn execute_clean(
                 ));
                 continue;
             }
+            if source_cannot_seal(finding.path()) {
+                executed.push(execute_finding(&by_path, finding, identity));
+                continue;
+            }
             let outcome = production::execute(&mut run, finding, identity);
             blocked = outcome.recovery_blocked;
             executed.push(outcome.execution);
@@ -67,17 +78,33 @@ pub(crate) fn execute_clean(
         return Ok(executed);
     }
 
-    let run = CleanRun {
-        ctx,
-        log: OperationLog::new(ctx),
-        reclamation_id,
-        purge,
-        recheck,
-    };
     Ok(plan
         .items_with_identities()
-        .map(|(finding, identity)| execute_finding(&run, finding, identity))
+        .map(|(finding, identity)| execute_finding(&by_path, finding, identity))
         .collect())
+}
+
+/// Whether `path`'s parent is positively on a filesystem sealed staging refuses.
+/// An account can have a store on its ext4 home and caches on Lustre scratch, and
+/// a source there moves by path while the rest of the plan seals. Anything short
+/// of that definite answer stays with sealed staging, which decides for itself.
+pub(super) fn source_cannot_seal(path: &Path) -> bool {
+    use degu_core::backend::CertificationError;
+    use rustix::fs::{Mode, OFlags};
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent) = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    matches!(
+        degu_core::backend::certify_held_fd_backend(&parent),
+        Err(CertificationError::UnsupportedFilesystem | CertificationError::UnsupportedPlatform)
+    )
 }
 
 struct CleanRun<'a> {

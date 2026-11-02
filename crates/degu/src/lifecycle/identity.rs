@@ -198,14 +198,91 @@ fn identity_changed(path: &Path, phase: &str) -> io::Error {
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
+    rename_exclusive(rustix::fs::CWD, source, rustix::fs::CWD, destination)
+}
+
+/// Moves `source` to `destination` unless something already holds that name.
+///
+/// NFS, Lustre, CephFS and BeeGFS clients refuse every rename flag with `EINVAL`,
+/// so there the kernel cannot be asked directly and the name is claimed first.
+/// `link` fails on a taken name for anything but a directory. A directory takes
+/// an empty placeholder, and a plain rename replaces only an empty directory, so
+/// a placeholder someone has since written into stays and the move is refused.
+///
+/// Every caller compares the destination's identity with the source's afterwards,
+/// which is what catches a placeholder replaced by another empty directory.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn rename_exclusive<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
+    source_dir: S,
+    source: &Path,
+    destination_dir: D,
+    destination: &Path,
+) -> io::Result<()> {
+    use rustix::io::Errno;
+    match rustix::fs::renameat_with(
+        &source_dir,
         source,
-        rustix::fs::CWD,
+        &destination_dir,
         destination,
         rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .map_err(io::Error::from)
+    ) {
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
+        other => return other.map_err(io::Error::from),
+    }
+    rename_by_claiming(source_dir, source, destination_dir, destination)
+}
+
+/// [`rename_exclusive`] for a filesystem whose rename takes no flags.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn rename_by_claiming<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
+    source_dir: S,
+    source: &Path,
+    destination_dir: D,
+    destination: &Path,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode};
+    let observed = rustix::fs::statat(&source_dir, source, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(observed.st_mode) != FileType::Directory {
+        rustix::fs::linkat(
+            &source_dir,
+            source,
+            &destination_dir,
+            destination,
+            AtFlags::empty(),
+        )?;
+        // Not a deletion: the object just gained the destination name, and this
+        // retires the other one, which is what a rename does in one step.
+        #[allow(clippy::disallowed_methods)]
+        return rustix::fs::unlinkat(&source_dir, source, AtFlags::empty())
+            .map_err(io::Error::from);
+    }
+    rustix::fs::mkdirat(&destination_dir, destination, Mode::RWXU)?;
+    move_onto_placeholder(source_dir, source, destination_dir, destination)
+}
+
+/// The second half of claiming a directory's name. Replaces `destination` only if
+/// it is still empty, and otherwise leaves both sides exactly as they were.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn move_onto_placeholder<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
+    source_dir: S,
+    source: &Path,
+    destination_dir: D,
+    destination: &Path,
+) -> io::Result<()> {
+    use rustix::io::Errno;
+    rustix::fs::renameat(&source_dir, source, &destination_dir, destination).map_err(|error| {
+        // Removes only what is still empty, so never anything a racer put there.
+        #[allow(clippy::disallowed_methods)]
+        let _ = rustix::fs::unlinkat(
+            &destination_dir,
+            destination,
+            rustix::fs::AtFlags::REMOVEDIR,
+        );
+        io::Error::from(match error {
+            Errno::NOTEMPTY => Errno::EXIST,
+            other => other,
+        })
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
@@ -290,14 +367,7 @@ fn rename_into_noreplace(
     parent_fd: &rustix::fd::OwnedFd,
     basename: &std::ffi::OsStr,
 ) -> io::Result<()> {
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        source,
-        parent_fd,
-        basename,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .map_err(io::Error::from)
+    rename_exclusive(rustix::fs::CWD, source, parent_fd, Path::new(basename))
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
@@ -394,14 +464,7 @@ fn rename_from_parent_noreplace(
     basename: &std::ffi::OsStr,
     destination: &Path,
 ) -> io::Result<()> {
-    rustix::fs::renameat_with(
-        parent_fd,
-        basename,
-        rustix::fs::CWD,
-        destination,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .map_err(io::Error::from)
+    rename_exclusive(parent_fd, Path::new(basename), rustix::fs::CWD, destination)
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
@@ -418,6 +481,95 @@ fn rename_from_parent_noreplace(
 
 #[cfg(test)]
 mod tests {
+    use rustix::fs::CWD;
+
+    // The kernel here takes the flag, so these drive the fallback directly.
+    #[test]
+    fn claiming_moves_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, destination) = (root.path().join("source"), root.path().join("destination"));
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("file"), b"kept").unwrap();
+        let before = std::fs::metadata(&source).unwrap();
+        super::rename_by_claiming(CWD, &source, CWD, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(destination.join("file")).unwrap(), b"kept");
+        // The move has to be the source itself, not a copy into the placeholder.
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(&destination).unwrap().ino(), before.ino());
+    }
+
+    #[test]
+    fn claiming_moves_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, destination) = (root.path().join("source"), root.path().join("destination"));
+        std::fs::write(&source, b"kept").unwrap();
+        super::rename_by_claiming(CWD, &source, CWD, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn claiming_moves_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, destination) = (root.path().join("source"), root.path().join("destination"));
+        std::os::unix::fs::symlink("no-such-target", &source).unwrap();
+        super::rename_by_claiming(CWD, &source, CWD, &destination).unwrap();
+        assert!(source.symlink_metadata().is_err());
+        assert_eq!(
+            std::fs::read_link(&destination).unwrap().to_str(),
+            Some("no-such-target")
+        );
+    }
+
+    // A taken name refuses each kind of source and moves nothing.
+    #[test]
+    fn claiming_refuses_taken() {
+        let root = tempfile::tempdir().unwrap();
+        let taken = root.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        let directory = root.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"kept").unwrap();
+        for source in [&directory, &file] {
+            let error = super::rename_by_claiming(CWD, source, CWD, &taken).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists,
+                "{source:?}"
+            );
+            assert!(source.exists());
+        }
+        assert_eq!(std::fs::read_dir(&taken).unwrap().count(), 0);
+    }
+
+    // Someone wrote into the placeholder after it was made: their file stays, the
+    // source stays, and the caller hears the name is taken.
+    #[test]
+    fn filled_placeholder_refuses() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, destination) = (root.path().join("source"), root.path().join("destination"));
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("racer"), b"theirs").unwrap();
+        let error = super::move_onto_placeholder(CWD, &source, CWD, &destination).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(source.is_dir());
+        assert_eq!(std::fs::read(destination.join("racer")).unwrap(), b"theirs");
+    }
+
+    // A failed move takes its empty placeholder back, or the name stays taken.
+    #[test]
+    fn failed_move_clears_placeholder() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, destination) = (root.path().join("absent"), root.path().join("destination"));
+        std::fs::create_dir(&destination).unwrap();
+        let error = super::move_onto_placeholder(CWD, &source, CWD, &destination).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!destination.exists());
+    }
+
     use super::{EntryIdentity, RenameFailure, unverified_destination};
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     use std::os::unix::fs::PermissionsExt;

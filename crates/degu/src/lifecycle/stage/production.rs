@@ -67,15 +67,16 @@ pub(super) fn batch_preflight(
     // How many items before this one reserve in each trash root, so each is
     // asked about the sequence it will take once they have.
     let mut ahead = HashMap::new();
-    let first_failure =
-        plan.items_with_identities()
-            .enumerate()
-            .find_map(|(index, (finding, identity))| {
-                preflight_item(ctx, finding, identity, &mut ahead)
-                    .and_then(require_batch_assessment)
-                    .err()
-                    .map(|reason| (index, finding.path().to_path_buf(), reason))
-            })?;
+    let first_failure = plan
+        .items_with_identities()
+        .enumerate()
+        .filter(|(_, (finding, _))| !super::source_cannot_seal(finding.path()))
+        .find_map(|(index, (finding, identity))| {
+            preflight_item(ctx, finding, identity, &mut ahead)
+                .and_then(require_batch_assessment)
+                .err()
+                .map(|reason| (index, finding.path().to_path_buf(), reason))
+        })?;
 
     Some(
         plan.items()

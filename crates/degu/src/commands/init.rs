@@ -88,6 +88,9 @@ fn refuse_activated_store_in(
 /// is evidence and not proof: it catches the case degu itself creates by
 /// default, which is the one people land in.
 pub(crate) fn run(json: bool) -> Result<()> {
+    if degu_core::activation::anchor_chain_unsupported() {
+        return print_no_setup_needed(json);
+    }
     let cleared = every_refusal_made_first()?;
     publish_the_namespace_provisioning_requires(&cleared)?;
     let outcome = match initialize_current_euid_self_authority() {
@@ -118,6 +121,22 @@ pub(crate) fn run(json: bool) -> Result<()> {
         mutated,
         json,
     )
+}
+
+/// A home on NFS, Lustre or similar cannot hold an anchor, and needs none: clean
+/// stages by path there. Saying so as success keeps `degu init` from reading as a
+/// failure the reader has to fix.
+fn print_no_setup_needed(json: bool) -> Result<()> {
+    if json {
+        crate::output::stdoutln!(
+            "{}",
+            serde_json::json!({"action": ACTION, "status": "not_needed", "mutated": false})
+        )
+    } else {
+        crate::output::stdoutln!(
+            "No setup needed: this account's home is on a filesystem outside ext4, XFS and APFS, so clean stages by path instead of sealing. undo restores from the operation log."
+        )
+    }
 }
 
 /// The refusals, and the evidence that they ran, in a namespace of their own.

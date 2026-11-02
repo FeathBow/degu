@@ -1434,6 +1434,50 @@ fn room_look_holds_nothing() {
     drop(look);
 }
 
+/// `degu doctor` reads this way, so a clean holding the anchor neither makes it
+/// fail nor sees the anchor as busy because of it.
+#[test]
+fn inspection_holds_nothing() {
+    let fixture = Fixture::new();
+    let held = activate_store_for_mutation(&fixture.anchor, &fixture.store).unwrap();
+    let MutationStoreActivation::Activated(_) = &held else {
+        panic!("the fixture store is certified");
+    };
+    assert!(matches!(
+        selection_for_locator(&fixture.anchor),
+        Err(StoreActivationError::Io { .. })
+    ));
+    let look = selection_for_locator_with(&fixture.anchor, INSPECTION_ACCESS).unwrap();
+    let inspection = inspection_from(look).unwrap();
+    assert_eq!(
+        inspection.readiness.activation(),
+        StoreActivationKind::Activated
+    );
+    assert_eq!(inspection.transactions.unwrap(), Vec::new());
+    drop(held);
+
+    let look = selection_for_locator_with(&fixture.anchor, INSPECTION_ACCESS).unwrap();
+    assert!(selection_for_locator(&fixture.anchor).is_ok());
+    drop(look);
+}
+
+/// A store whose WAL cannot be read is not an empty one. The authority's answer
+/// still stands beside the failure, and the failure reaches the report.
+#[test]
+fn inspection_reports_unreadable() {
+    let fixture = Fixture::new();
+    drop(activate_store_for_mutation(&fixture.anchor, &fixture.store).unwrap());
+    let look = selection_for_locator_with(&fixture.anchor, INSPECTION_ACCESS).unwrap();
+    let wal = fixture.store.join(crate::seal::store::WAL_FILE_NAME);
+    std::fs::rename(&wal, wal.with_extension("aside")).unwrap();
+    let inspection = inspection_from(look).unwrap();
+    assert_eq!(
+        inspection.readiness.activation(),
+        StoreActivationKind::Activated
+    );
+    assert!(inspection.transactions.is_err());
+}
+
 /// A look opens only a store that is already published, so it takes no part
 /// in publication and leaves alone the lock on the store's parent that
 /// publishers and every exclusive open serialize on. While another process

@@ -14,8 +14,8 @@ use crate::backend::{
 };
 use crate::seal::sidecar::TreeSidecarStore;
 use crate::seal::wal::{
-    CompactionPlan, ExclusiveFileLock, MAX_WAL_LEN, RecoveryLockError, RecoverySession, WalRoom,
-    WalRoomError, room_in,
+    CompactionPlan, ExclusiveFileLock, MAX_WAL_LEN, RecoveryLockError, RecoverySession,
+    StandingTransaction, WalRoom, WalRoomError, room_in, standing_in,
 };
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{FileType, Mode, OFlags, RenameFlags};
@@ -68,6 +68,9 @@ std::thread_local! {
     pub(crate) static EXISTING_STORE_SYNCS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 }
+
+/// How many times a lease-free read of the WAL is tried before its failure stands.
+const UNLEASED_READ_ATTEMPTS: u32 = 3;
 
 /// Where a compaction assembles the next WAL before it replaces the live one.
 /// Fixed, because the store directory lock makes the name uncontended, and a
@@ -339,6 +342,21 @@ impl SealWalStore {
     /// a guess. Either way the measure is advice, since staging measures again
     /// under the lease before it writes anything.
     pub fn room(&self) -> Result<WalRoom, WalRoomError> {
+        room_in(self.read_unleased()?)
+    }
+
+    /// The transactions in this WAL that a reader should hear about, read the way
+    /// [`Self::room`] reads, so nothing is repaired and nobody waits.
+    ///
+    /// Unlike the room this is the only answer its caller gets, and a session
+    /// running alongside is the ordinary case rather than a race, so a read that
+    /// lands inside an append or a compaction is asked again before it is
+    /// reported as what the store holds.
+    pub fn standing_transactions(&self) -> Result<Vec<StandingTransaction>, WalRoomError> {
+        read_settled(|| Ok(standing_in(&self.read_unleased()?)?))
+    }
+
+    fn read_unleased(&self) -> Result<Vec<u8>, WalRoomError> {
         let wal_path = self.path.join(WAL_FILE_NAME);
         let parent_path = self.path.parent().unwrap_or_else(|| Path::new("/"));
         validate_store_binding(
@@ -364,7 +382,7 @@ impl SealWalStore {
             &mut io::Read::take(File::from(fd), MAX_WAL_LEN + 1),
             &mut bytes,
         )?;
-        room_in(bytes)
+        Ok(bytes)
     }
 
     pub(crate) fn try_lease(&self) -> Result<RecoverySession, StoreError> {
@@ -773,6 +791,21 @@ fn try_lock_directory(directory: &OwnedFd) -> Result<ExclusiveFileLock, StoreErr
     let lock_fd = rustix::fs::openat(directory, ".", OPEN_DIRECTORY, Mode::empty())
         .map_err(|error| StoreError::Lease(RecoveryLockError::Io(error.into())))?;
     Ok(ExclusiveFileLock::try_acquire(File::from(lock_fd))?)
+}
+
+/// Asks `read` until it answers, a few times over a moment. What a session writes
+/// settles in far less than that, so a failure that survives it is the WAL's own.
+fn read_settled<T>(mut read: impl FnMut() -> Result<T, WalRoomError>) -> Result<T, WalRoomError> {
+    let mut attempts = 1;
+    loop {
+        match read() {
+            Err(_) if attempts < UNLEASED_READ_ATTEMPTS => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            answer => return answer,
+        }
+    }
 }
 
 pub(crate) fn probe_store_parent_backend(path: &Path) -> Result<WalStoreBackend, StoreError> {

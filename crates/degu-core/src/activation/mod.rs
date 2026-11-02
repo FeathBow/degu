@@ -76,17 +76,18 @@ use selection::{
 };
 pub use selection::{
     ActivationAuthorityMode, AuthorityClaimPublicationState, CurrentEuidAuthorityReadiness,
-    SelfAuthorityInitializationError, SelfAuthorityInitializationOutcome,
+    CurrentEuidInspection, SelfAuthorityInitializationError, SelfAuthorityInitializationOutcome,
     SelfAuthorityInitializationPostProvisionError, WalRoomInspectionError,
-    activate_current_euid_store, check_current_euid_authority_readiness,
-    check_current_euid_mutation_readiness, current_euid_system_authority, current_euid_wal_room,
-    initialize_current_euid_self_authority,
+    activate_current_euid_store, check_current_euid_mutation_readiness,
+    current_euid_system_authority, current_euid_wal_room, initialize_current_euid_self_authority,
+    inspect_euid_authority,
 };
 #[cfg(test)]
 use selection::{
-    AuthorityChoice, choose_authority, complete_provisioned_self_authority_with,
-    ensure_authority_claim_observed, open_authority_candidate, require_current_self_path_with,
-    room_from, select_authority_pair, selection_for_locator, selection_for_locator_with,
+    AuthorityChoice, INSPECTION_ACCESS, choose_authority, complete_provisioned_self_authority_with,
+    ensure_authority_claim_observed, inspection_from, open_authority_candidate,
+    require_current_self_path_with, room_from, select_authority_pair, selection_for_locator,
+    selection_for_locator_with,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,12 +324,14 @@ struct AuthorityRoot {
 /// How an activation anchor is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AnchorAccess {
-    /// Locked, and made durable again: what every mutation and every readiness
-    /// check takes, so two of them cannot publish competing evidence.
+    /// Locked, and made durable again: what every mutation takes, and what it
+    /// asks a readiness question through, so two of them cannot publish competing
+    /// evidence.
     Exclusive,
     /// Neither locked nor synced, for a look that must not make a concurrent
-    /// clean see the anchor as busy. It reads the same records and runs the
-    /// same checks on them; it only holds nothing while it does.
+    /// clean see the anchor as busy, as `degu doctor` and the preview's room
+    /// measure are. It reads the same records and runs the same checks on them;
+    /// it only holds nothing while it does.
     ReadOnly,
 }
 

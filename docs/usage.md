@@ -136,7 +136,7 @@ degu trash purge --path ~/.cache/huggingface
 
 To select one particular staged copy, use `--entry` with its trash path from `degu trash list`. It is repeatable, matches the exact entry rather than its original location, and cannot be combined with `--path`. If a selected entry is no longer available, the command refuses the selected plan. Interrupted purge claims remain part of the full-purge workflow.
 
-A sealed purge interrupted after its durable WAL claim is different: startup marks it `RecoveryRequired`; it does not become a legacy claim that `trash purge` may guess or retry.
+A sealed purge interrupted after its durable WAL claim is different: startup marks it `RecoveryRequired`; it does not become a legacy claim that `trash purge` may guess or retry. `degu doctor` names the transaction.
 
 A deletion that completed but could not be written to the operation log is reported apart from one that did not delete, because only the second is worth repeating. Both `trash purge --json` and the `expiry` section of `clean --json` list entries to retry under `failed` and completed-but-unrecorded deletions under `unrecorded`; a run whose only fault is an unrecorded deletion warns and exits 0. The `degu ops` history will not show such a deletion, so reconcile it against `degu trash list` rather than repeating it.
 

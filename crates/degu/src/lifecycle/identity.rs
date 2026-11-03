@@ -115,6 +115,35 @@ impl EntryIdentity {
                 parent: parent.to_path_buf(),
                 error,
             })?;
+        self.move_into_parent(source, destination, &parent_fd, &basename)
+    }
+
+    /// [`Self::rename_verified_into_parent`] for an entry moved by path. Its parent
+    /// is held to kind and inode: another node of a network filesystem numbers the
+    /// mount differently, and on this path that says nothing about the directory.
+    pub(crate) fn rename_by_path_into_parent(
+        &self,
+        source: &Path,
+        destination: &Path,
+        destination_parent: ObjectIdentity,
+    ) -> Result<Self, RenameFailure> {
+        let (parent, basename) = split_destination(destination).map_err(RenameFailure::Source)?;
+        let parent_fd = open_parent_same_inode(parent, destination_parent).map_err(|error| {
+            RenameFailure::UnauthenticatedParent {
+                parent: parent.to_path_buf(),
+                error,
+            }
+        })?;
+        self.move_into_parent(source, destination, &parent_fd, &basename)
+    }
+
+    fn move_into_parent(
+        &self,
+        source: &Path,
+        destination: &Path,
+        parent_fd: &rustix::fd::OwnedFd,
+        basename: &std::ffi::OsStr,
+    ) -> Result<Self, RenameFailure> {
         // The source recheck sits after parent authentication, which resolves
         // and opens paths and is not constant time: a source swapped during it
         // would otherwise be renamed into the authenticated destination.
@@ -125,7 +154,7 @@ impl EntryIdentity {
                 "before the move",
             )));
         }
-        rename_into_noreplace(source, &parent_fd, &basename).map_err(RenameFailure::Source)?;
+        rename_into_noreplace(source, parent_fd, basename).map_err(RenameFailure::Source)?;
         let moved = Self::capture(destination)
             .map_err(|error| unverified_destination(source, destination, Some(error)))?;
         if !self.same_object(&moved) {
@@ -434,6 +463,30 @@ pub(in crate::lifecycle) fn open_parent_verified(
     let opened = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
     expected.require(logical_parent, parent_identity(&opened))?;
     Ok(fd)
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn open_parent_same_inode(
+    logical_parent: &Path,
+    expected: ObjectIdentity,
+) -> io::Result<rustix::fd::OwnedFd> {
+    let fd = open_directory_following(logical_parent)?;
+    let opened = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+    if !crate::lifecycle::trash::parent_identity(&opened).same_inode(&expected) {
+        return Err(identity_changed(logical_parent, "since it was staged"));
+    }
+    Ok(fd)
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn open_parent_same_inode(
+    _logical_parent: &Path,
+    _expected: ObjectIdentity,
+) -> io::Result<rustix::fd::OwnedFd> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "verified parent open is supported only on Linux and macOS",
+    ))
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]

@@ -1034,3 +1034,36 @@ fn an_abandoned_compaction_is_reported_on_the_startup_report() {
     assert_eq!(report.abandoned_compaction(), None);
     drop(engine);
 }
+
+fn strong_identity(device: u64, inode: u64) -> StrongObjectIdentity {
+    StrongObjectIdentity::new_with_mount(
+        device,
+        inode,
+        crate::seal::wal::ObjectIncarnation::new(1),
+        device,
+    )
+}
+
+// NFS reports no birth time, so a strong identity cannot be had there. A different
+// device or inode needs none to be told apart.
+#[test]
+fn other_object_needs_no_strong_identity() {
+    let probe = probe_identity_with((9, 9), strong_identity(1, 2), || {
+        Err(crate::staging::recovery::RecoveryRebindError::StrongIdentityUnavailable)
+    });
+    assert_eq!(probe, ForwardDirectoryIdentityProbe::Mismatch);
+}
+
+// The same device and inode is what only a strong identity can settle.
+#[test]
+fn same_object_stays_uncertain() {
+    let probe = probe_identity_with((1, 2), strong_identity(1, 2), || {
+        Err(crate::staging::recovery::RecoveryRebindError::StrongIdentityUnavailable)
+    });
+    assert!(matches!(probe, ForwardDirectoryIdentityProbe::Uncertain(_)));
+    let expected = strong_identity(1, 2);
+    assert_eq!(
+        probe_identity_with((1, 2), expected, || Ok(expected)),
+        ForwardDirectoryIdentityProbe::Match
+    );
+}

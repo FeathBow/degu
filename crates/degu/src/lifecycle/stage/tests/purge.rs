@@ -29,6 +29,7 @@ fn committed_fixture(bytes_allocated: u64, inodes: u64) -> CommittedFixture {
             finding: &finding,
             identity: &identity,
             entry: entry.clone(),
+            moved_by_path: false,
             reclamation_id: "run",
         },
         &mut append,

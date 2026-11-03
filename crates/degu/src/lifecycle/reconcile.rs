@@ -218,11 +218,32 @@ struct TrashVisit<'a> {
 }
 
 pub(crate) fn reconcile_pending_record(record: &OpRecord, entry: &Path) -> PendingState {
+    let (source, destination) = (identity_probe(&record.path), identity_probe(entry));
     reconcile_pending_move(
-        identity_probe(&record.path),
-        identity_probe(entry),
-        record.expected_identity,
+        source,
+        destination,
+        comparable_expected(record, [source, destination]),
     )
+}
+
+/// What a pending record can be compared against on this node. An entry moved by
+/// path is identified by kind and inode, so its device and ctime are read as
+/// whatever is observed now: another client numbers its devices for itself, and a
+/// job still writing moves the ctime. A different inode still fails the comparison.
+fn comparable_expected(record: &OpRecord, probes: [PendingProbe; 2]) -> Option<ObjectIdentity> {
+    let expected = record.expected_identity?;
+    if !record.moved_by_path {
+        return Some(expected);
+    }
+    let observed = probes.into_iter().find_map(|probe| match probe {
+        PendingProbe::Present(identity) => Some(identity),
+        _ => None,
+    });
+    Some(observed.map_or(expected, |observed| ObjectIdentity {
+        kind: expected.kind,
+        inode: expected.inode,
+        ..observed
+    }))
 }
 
 fn identity_probe(path: &Path) -> PendingProbe {
@@ -244,16 +265,17 @@ pub(crate) fn recorded_entry_state(record: &OpRecord, entry: &Path) -> RecordedE
     match ObjectIdentity::capture(entry) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => RecordedEntryState::Missing,
         Err(_) => RecordedEntryState::Ambiguous,
-        Ok(actual) if record.expected_identity == Some(actual) => RecordedEntryState::Match,
+        Ok(actual) if record.identifies(&actual) => RecordedEntryState::Match,
         Ok(_) => RecordedEntryState::Ambiguous,
     }
 }
 
 fn reconcile_pending_restore(record: &OpRecord, entry: &Path) -> PendingState {
+    let (source, destination) = (identity_probe(entry), identity_probe(&record.path));
     reconcile_pending_move(
-        identity_probe(entry),
-        identity_probe(&record.path),
-        record.expected_identity,
+        source,
+        destination,
+        comparable_expected(record, [source, destination]),
     )
 }
 

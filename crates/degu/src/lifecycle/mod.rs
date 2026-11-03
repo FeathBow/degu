@@ -37,7 +37,7 @@ pub(crate) use stage::feasibility;
 pub(crate) use stage::{
     CapturedCleanPlan, CleanExecution, CleanExecutionFailure, cleaned_resources,
 };
-pub(crate) use storage::sealed_staging_store_path;
+pub(crate) use storage::{AccountRoute, account_route, sealed_staging_store_path};
 pub(crate) use storage::{
     StoreCoverage, activated_store_coverage, forget_trash_root, publish_existing_namespace,
     same_directory, state_home_of,
@@ -641,11 +641,11 @@ fn sealed_legacy_undo_block(
 }
 
 #[cfg(debug_assertions)]
-fn integration_test_legacy_clean() -> bool {
+pub(super) fn integration_test_legacy_clean() -> bool {
     std::env::var_os("DEGU_INTEGRATION_TEST_LEGACY_CLEAN").is_some()
 }
 
 #[cfg(not(debug_assertions))]
-fn integration_test_legacy_clean() -> bool {
+pub(super) fn integration_test_legacy_clean() -> bool {
     false
 }

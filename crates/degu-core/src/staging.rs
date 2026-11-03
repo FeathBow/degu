@@ -242,7 +242,34 @@ pub fn probe_forward_directory_identity(
             return ForwardDirectoryIdentityProbe::Uncertain(io::Error::from(error).to_string());
         }
     };
-    match strong_identity_fd(&fd) {
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "st_dev is u64 on Linux and i32 on macOS"
+    )]
+    let observed = match rustix::fs::fstat(&fd) {
+        Ok(stat) => (stat.st_dev as u64, stat.st_ino as u64),
+        Err(error) => {
+            return ForwardDirectoryIdentityProbe::Uncertain(io::Error::from(error).to_string());
+        }
+    };
+    probe_identity_with(observed, expected, || strong_identity_fd(&fd))
+}
+
+/// A different device or inode already shows this is another object. It needs no
+/// strong identity to say so, which matters because a filesystem that reports no
+/// birth time, like NFS, cannot produce one, and an unrelated directory on it must
+/// not read as "could not tell" beside every entry in the WAL. Where device and
+/// inode do match, only the strong identity can tell, and failing to get it stays
+/// uncertain.
+fn probe_identity_with(
+    observed: (u64, u64),
+    expected: StrongObjectIdentity,
+    strong: impl FnOnce() -> Result<StrongObjectIdentity, crate::staging::recovery::RecoveryRebindError>,
+) -> ForwardDirectoryIdentityProbe {
+    if observed != (expected.device(), expected.inode()) {
+        return ForwardDirectoryIdentityProbe::Mismatch;
+    }
+    match strong() {
         Ok(actual) if actual == expected => ForwardDirectoryIdentityProbe::Match,
         Ok(_) => ForwardDirectoryIdentityProbe::Mismatch,
         Err(error) => ForwardDirectoryIdentityProbe::Uncertain(error.to_string()),

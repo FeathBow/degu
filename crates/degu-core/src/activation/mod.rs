@@ -68,6 +68,8 @@ static NEXT_TEMP_NAME: AtomicU64 = AtomicU64::new(1);
 compile_error!("integration-test-anchor must never be enabled in a release build");
 #[cfg(feature = "integration-test-anchor")]
 const INTEGRATION_TEST_ANCHOR_ENV: &str = "DEGU_INTEGRATION_TEST_ANCHOR";
+#[cfg(feature = "integration-test-anchor")]
+const INTEGRATION_TEST_NO_ANCHOR_ENV: &str = "DEGU_INTEGRATION_TEST_NO_ANCHOR";
 
 mod selection;
 use selection::{
@@ -77,10 +79,10 @@ use selection::{
 pub use selection::{
     ActivationAuthorityMode, AuthorityClaimPublicationState, CurrentEuidAuthorityReadiness,
     SelfAuthorityInitializationError, SelfAuthorityInitializationOutcome,
-    SelfAuthorityInitializationPostProvisionError, WalRoomInspectionError,
-    activate_current_euid_store, anchor_chain_unsupported, check_current_euid_authority_readiness,
-    check_current_euid_mutation_readiness, current_euid_system_authority, current_euid_wal_room,
-    initialize_current_euid_self_authority,
+    SelfAuthorityInitializationPostProvisionError, SessionRoute, WalRoomInspectionError,
+    activate_current_euid_store, check_current_euid_authority_readiness,
+    check_current_euid_mutation_readiness, current_euid_route, current_euid_system_authority,
+    current_euid_wal_room, initialize_current_euid_self_authority,
 };
 #[cfg(test)]
 use selection::{
@@ -241,6 +243,10 @@ pub enum StoreActivationError {
     #[error("activation is not in a resumable never/preparing state")]
     NotResumable,
     #[error(
+        "a sealed-staging store exists at {store}, but no anchor can exist on this account's filesystems, so nothing can authenticate it"
+    )]
+    StrandedStore { store: PathBuf },
+    #[error(
         "neither activation authority is provisioned (system: {system}; self-managed: {self_managed})"
     )]
     NoAuthority {
@@ -361,6 +367,13 @@ pub enum MutationStoreActivation {
 /// was ever possible, so no store can have been activated through one.
 pub struct UnsupportedNeverActivatedLease {
     _authorities: Option<AuthorityLease>,
+}
+
+impl UnsupportedNeverActivatedLease {
+    /// Whether this session stands on no authority at all, because none could exist.
+    pub fn holds_no_authority(&self) -> bool {
+        self._authorities.is_none()
+    }
 }
 
 #[cfg(test)]

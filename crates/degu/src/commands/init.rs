@@ -88,10 +88,15 @@ fn refuse_activated_store_in(
 /// is evidence and not proof: it catches the case degu itself creates by
 /// default, which is the one people land in.
 pub(crate) fn run(json: bool) -> Result<()> {
-    if degu_core::activation::anchor_chain_unsupported() {
-        return print_no_setup_needed(json);
-    }
     let cleared = every_refusal_made_first()?;
+    // After the refusals: an account with a store or a system authority is told
+    // about those first, whatever this filesystem can hold.
+    let ctx = DetectCtx::from_process().context("failed to read this account's environment")?;
+    match crate::lifecycle::account_route(&ctx) {
+        crate::lifecycle::AccountRoute::Anchorless => return print_no_setup_needed(json),
+        crate::lifecycle::AccountRoute::Stranded(refusal) => anyhow::bail!("{refusal}"),
+        crate::lifecycle::AccountRoute::Sealed | crate::lifecycle::AccountRoute::ByPath => {}
+    }
     publish_the_namespace_provisioning_requires(&cleared)?;
     let outcome = match initialize_current_euid_self_authority() {
         Ok(outcome) => outcome,

@@ -50,7 +50,26 @@ pub(crate) fn undo_group(
         .map(sealed_undoable_groups)
         .unwrap_or_default();
 
+    // Asked for nothing in particular, undo restores the newest group, whichever
+    // authority holds it. Going to the WAL first would skip a newer group moved by
+    // path and restore an older sealed one instead.
+    let newest_sealed = engine.as_deref().and_then(|engine| {
+        engine
+            .production_entries()
+            .iter()
+            .rev()
+            .find(|entry| sealed_undo_active(entry.state()))
+            .map(|entry| entry.reclamation_id().to_owned())
+    });
+    let log_group_first = wanted.is_none()
+        && log_group_is_newer(
+            legacy_selection
+                .as_ref()
+                .and_then(|selection| selection.reclamation_id.as_deref()),
+            newest_sealed.as_deref(),
+        );
     if let Some(engine) = engine
+        && !log_group_first
         && let Some(report) = undo_group_verified(ctx, &log, &records, engine, wanted)?
     {
         return Ok(Some(report));
@@ -71,6 +90,16 @@ pub(crate) fn undo_group(
     let report = restore_selection(&log, selection, blocker)?;
     trace_summary(&report, &reclamation_label);
     Ok(Some(report))
+}
+
+/// Compares the time a reclamation id starts with. An id this cannot read, or a tie,
+/// leaves the WAL's group first, which is the order undo has always taken.
+fn log_group_is_newer(log_group: Option<&str>, sealed_group: Option<&str>) -> bool {
+    let started = |id: &str| id.split('-').next()?.parse::<u64>().ok();
+    match (log_group.and_then(started), sealed_group.and_then(started)) {
+        (Some(log_group), Some(sealed_group)) => log_group > sealed_group,
+        _ => false,
+    }
 }
 
 fn undo_group_verified(
@@ -368,6 +397,18 @@ fn trace_summary(report: &UndoReport, reclamation_label: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn log_group_newer_only() {
+        use super::log_group_is_newer;
+        assert!(log_group_is_newer(Some("200-1-path"), Some("100-9")));
+        assert!(!log_group_is_newer(Some("100-1-path"), Some("200-9")));
+        // One clean, both routes: the tie leaves the WAL's group first.
+        assert!(!log_group_is_newer(Some("100-9-path"), Some("100-9")));
+        assert!(!log_group_is_newer(None, Some("100-9")));
+        assert!(!log_group_is_newer(Some("200-1"), None));
+        assert!(!log_group_is_newer(Some("legacy"), Some("100-9")));
+    }
+
     use super::*;
     use degu_core::oplog::{OpAction, OpRecord};
 
@@ -404,6 +445,7 @@ mod tests {
             reclamation_id: Some("group".into()),
             expected_identity: None,
             destination_parent: None,
+            moved_by_path: false,
             outcome: OpOutcome::Ok,
         }
     }

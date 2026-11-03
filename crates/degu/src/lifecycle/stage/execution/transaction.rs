@@ -12,6 +12,7 @@ pub(crate) struct StageRequest<'a> {
     pub(crate) finding: &'a Finding,
     pub(crate) identity: &'a EntryIdentity,
     pub(crate) entry: PathBuf,
+    pub(crate) moved_by_path: bool,
     pub(crate) reclamation_id: &'a str,
 }
 
@@ -123,6 +124,7 @@ pub(in crate::lifecycle::stage) fn stage_finding_with_log(
         reclamation_id: Some(request.reclamation_id.to_string()),
         expected_identity: Some(request.identity.oplog_identity()),
         destination_parent: Some(destination_parent),
+        moved_by_path: request.moved_by_path,
     });
     if let Err(err) = append(&pending) {
         let reason = release_failed_reservation(
@@ -140,6 +142,7 @@ pub(in crate::lifecycle::stage) fn stage_finding_with_log(
         reclamation_id: Some(request.reclamation_id.to_string()),
         expected_identity: clean_op_identity(&outcome),
         destination_parent: clean_op_destination_parent(&outcome),
+        moved_by_path: request.moved_by_path,
     });
     if let Err(err) = append(&final_record) {
         return append_failure(&request, outcome, err);
@@ -359,6 +362,7 @@ pub(crate) fn record_clean_failure(request: CleanFailure<'_>) -> CleanExecution 
         reclamation_id: request.reclamation_id,
         expected_identity: None,
         destination_parent: None,
+        moved_by_path: false,
     });
     let reason = match request.log.append(&record) {
         Ok(()) => request.reason,

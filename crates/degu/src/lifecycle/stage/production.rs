@@ -63,20 +63,25 @@ pub(super) struct ProductionOutcome {
 pub(super) fn batch_preflight(
     ctx: &DetectCtx,
     plan: &CapturedCleanPlan,
+    session_by_path: bool,
 ) -> Option<Vec<CleanExecution>> {
     // How many items before this one reserve in each trash root, so each is
     // asked about the sequence it will take once they have.
     let mut ahead = HashMap::new();
-    let first_failure = plan
-        .items_with_identities()
-        .enumerate()
-        .filter(|(_, (finding, _))| !super::source_cannot_seal(finding.path()))
-        .find_map(|(index, (finding, identity))| {
-            preflight_item(ctx, finding, identity, &mut ahead)
-                .and_then(require_batch_assessment)
-                .err()
-                .map(|reason| (index, finding.path().to_path_buf(), reason))
-        })?;
+    let first_failure =
+        plan.items_with_identities()
+            .enumerate()
+            .find_map(|(index, (finding, identity))| {
+                let preflight = if session_by_path || super::source_cannot_seal(finding.path()) {
+                    preflight_by_path(ctx, finding, &mut ahead)
+                } else {
+                    preflight_item(ctx, finding, identity, &mut ahead)
+                        .and_then(require_batch_assessment)
+                };
+                preflight
+                    .err()
+                    .map(|reason| (index, finding.path().to_path_buf(), reason))
+            })?;
 
     Some(
         plan.items()
@@ -106,6 +111,33 @@ pub(super) fn batch_preflight(
             })
             .collect(),
     )
+}
+
+/// What a batch can know about a location that moves by path before anything in the
+/// batch has moved: whether the trash can hold its name. A path that cannot be
+/// resolved here is left for staging to report, as it reports every other failure.
+fn preflight_by_path(
+    ctx: &DetectCtx,
+    finding: &Finding,
+    ahead: &mut HashMap<PathBuf, u64>,
+) -> Result<(), String> {
+    let path = finding.path();
+    let (Some(parent), Some(basename)) = (path.parent(), path.file_name()) else {
+        return Ok(());
+    };
+    let (Ok(parent), Ok(trash_root)) = (
+        std::fs::canonicalize(parent),
+        super::super::storage::prospective_trash_dir(ctx, path),
+    ) else {
+        return Ok(());
+    };
+    let before = ahead.entry(trash_root.clone()).or_insert(0);
+    let sequence = planned_sequence(&trash_root, *before);
+    *before += 1;
+    if super::feasibility::name_fits(&parent, basename, sequence) == Ok(false) {
+        return Err(super::feasibility::NAME_TOO_LONG.to_owned());
+    }
+    Ok(())
 }
 
 fn require_batch_assessment(outcome: HeldTreePolicyAssessmentOutcome) -> Result<(), String> {
@@ -602,6 +634,7 @@ fn execute_reserved(
         reclamation_id: Some(run.reclamation_id.clone()),
         expected_identity: Some(current_identity),
         destination_parent: Some(restore_parent),
+        moved_by_path: false,
         outcome: OpOutcome::Ok,
     });
     let jsonl_projection_failure = run.log.append(&record).err().map(|error| error.to_string());

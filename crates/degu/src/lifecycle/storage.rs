@@ -165,6 +165,72 @@ fn ensure_state_dir(ctx: &DetectCtx) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// What a mutation session for this account would stand on, asked without locking
+/// or writing, so that `doctor`, `init`, the preview, the review and the mutation
+/// all give the one answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AccountRoute {
+    /// An authority exists or can exist, and sealed staging decides per location.
+    Sealed,
+    /// Everything moves by path, under an authority that records no store.
+    ByPath,
+    /// Everything moves by path, and no authority could exist here.
+    Anchorless,
+    /// No authority can exist here, but something staged another way is visible.
+    Stranded(String),
+}
+
+impl AccountRoute {
+    pub(crate) fn stages_by_path(&self) -> bool {
+        matches!(self, Self::ByPath | Self::Anchorless)
+    }
+}
+
+pub(crate) fn account_route(ctx: &DetectCtx) -> AccountRoute {
+    use degu_core::activation::SessionRoute;
+    match degu_core::activation::current_euid_route(&sealed_staging_store_path(ctx)) {
+        SessionRoute::Sealed => AccountRoute::Sealed,
+        SessionRoute::ByPath => AccountRoute::ByPath,
+        SessionRoute::Stranded(store) => AccountRoute::Stranded(format!(
+            "a sealed-staging store exists at {}, but no anchor can exist on this account's filesystems, so nothing can authenticate it",
+            store.display()
+        )),
+        SessionRoute::ByPathAnchorless => match staged_without_marker(ctx) {
+            Some(refusal) => AccountRoute::Stranded(refusal),
+            None => AccountRoute::Anchorless,
+        },
+    }
+}
+
+/// Something in the trash this account's log does not say was moved by path. It may
+/// be sealed, and with no anchor there is no authority to say otherwise. A log that
+/// cannot be read cannot rule that out either.
+fn staged_without_marker(ctx: &DetectCtx) -> Option<String> {
+    let records = match super::journal::OperationLog::new(ctx).read() {
+        Ok(records) => records,
+        Err(error) => {
+            return Some(format!(
+                "the operation log could not be read to rule out sealed entries: {error}"
+            ));
+        }
+    };
+    records
+        .iter()
+        .filter(|record| {
+            record.action == degu_core::oplog::OpAction::Trash
+                && !record.moved_by_path
+                && !matches!(record.outcome, degu_core::oplog::OpOutcome::Failed { .. })
+        })
+        .filter_map(|record| record.trash_entry.as_deref())
+        .find(|entry| super::reconcile::probe_exists_no_follow(entry))
+        .map(|entry| {
+            format!(
+                "{} was not staged by path and may be sealed, but no anchor can exist on this account's filesystems to authenticate it",
+                entry.display()
+            )
+        })
+}
+
 pub(crate) fn sealed_staging_store_path(ctx: &DetectCtx) -> PathBuf {
     ctx.xdg_state().join("degu").join(SEALED_STAGING_STORE_NAME)
 }
@@ -206,14 +272,22 @@ where
     })?;
     let desired = parent.join(SEALED_STAGING_STORE_NAME);
 
-    activate(&desired).map_err(|error| {
+    let activation = activate(&desired).map_err(|error| {
         // The state is the same one `degu doctor` reports, so say what doctor
         // says. Without this the reader gets two paths and no way forward.
         let remedy = crate::commands::doctor::activation_remedy(&error);
         anyhow::Error::new(error)
             .context(remedy)
             .context("failed to discover or activate the current account sealed-staging store")
-    })
+    })?;
+    if let degu_core::activation::MutationStoreActivation::UnsupportedNeverActivated(lease) =
+        &activation
+        && lease.holds_no_authority()
+        && let Some(refusal) = staged_without_marker(ctx)
+    {
+        anyhow::bail!("{refusal}");
+    }
+    Ok(activation)
 }
 
 pub(crate) fn acquire_mutation_lock(ctx: &DetectCtx) -> Result<std::fs::File> {

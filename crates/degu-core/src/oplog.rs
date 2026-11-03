@@ -28,7 +28,31 @@ pub struct OpRecord {
     /// restore refuses because the destination parent cannot be authenticated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_parent: Option<ObjectIdentity>,
+    /// Staged by path on a filesystem degu cannot seal, or in a session with no
+    /// sealed store. Absent on older records, which stay held to the exact identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved_by_path: bool,
     pub outcome: OpOutcome,
+}
+
+impl OpRecord {
+    /// Whether `actual` is the object this record staged.
+    ///
+    /// A sealed entry cannot change, so anything but the exact identity is a
+    /// different object. An entry moved by path can: a job that held the tree open
+    /// goes on writing, which moves its ctime, and a network client numbers its
+    /// devices for itself, so another node sees another device. Under a private
+    /// trash path, the object's kind and inode are what still identify it.
+    pub fn identifies(&self, actual: &ObjectIdentity) -> bool {
+        let Some(expected) = self.expected_identity else {
+            return false;
+        };
+        if self.moved_by_path {
+            expected.same_inode(actual)
+        } else {
+            expected == *actual
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +97,12 @@ impl ObjectIdentity {
             ctime_seconds: metadata.ctime(),
             ctime_nanoseconds: metadata.ctime_nsec(),
         }
+    }
+
+    /// Kind and inode alone: the part of an identity that means the same thing on
+    /// every client of a network filesystem.
+    pub fn same_inode(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.inode == other.inode
     }
 
     pub fn same_object(&self, other: &Self) -> bool {

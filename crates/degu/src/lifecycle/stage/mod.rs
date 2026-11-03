@@ -31,10 +31,19 @@ pub(crate) fn execute_clean(
     sealed_staging: Option<&mut degu_core::staging::ReadyStagingEngine>,
 ) -> anyhow::Result<Vec<CleanExecution>> {
     let reclamation_id = reclamation_id();
+    // A session with no sealed store stages everything by path. One with a store
+    // stages by path only what cannot be sealed, as a group of its own: an undo
+    // answers to one authority at a time, and a group that mixes the two is refused
+    // whole, because it could be a WAL entry the log has lost track of.
     let by_path = CleanRun {
         ctx,
         log: OperationLog::new(ctx),
-        reclamation_id: reclamation_id.clone(),
+        reclamation_id: if sealed_staging.is_some() {
+            format!("{reclamation_id}-path")
+        } else {
+            reclamation_id.clone()
+        },
+        session_by_path: sealed_staging.is_none() && !super::integration_test_legacy_clean(),
         purge,
         recheck,
     };
@@ -48,7 +57,7 @@ pub(crate) fn execute_clean(
             purge,
         };
         if plan.requires_atomic_batch_preflight()
-            && let Some(rejected) = production::batch_preflight(ctx, plan)
+            && let Some(rejected) = production::batch_preflight(ctx, plan, false)
         {
             return Ok(rejected);
         }
@@ -78,6 +87,12 @@ pub(crate) fn execute_clean(
         return Ok(executed);
     }
 
+    if by_path.session_by_path
+        && plan.requires_atomic_batch_preflight()
+        && let Some(rejected) = production::batch_preflight(ctx, plan, true)
+    {
+        return Ok(rejected);
+    }
     Ok(plan
         .items_with_identities()
         .map(|(finding, identity)| execute_finding(&by_path, finding, identity))
@@ -91,6 +106,10 @@ pub(crate) fn execute_clean(
 pub(super) fn source_cannot_seal(path: &Path) -> bool {
     use degu_core::backend::CertificationError;
     use rustix::fs::{Mode, OFlags};
+    #[cfg(debug_assertions)]
+    if let Some(prefix) = std::env::var_os("DEGU_INTEGRATION_TEST_CANNOT_SEAL") {
+        return path.starts_with(prefix);
+    }
     let Some(parent) = path.parent() else {
         return false;
     };
@@ -111,6 +130,7 @@ struct CleanRun<'a> {
     ctx: &'a DetectCtx,
     log: OperationLog,
     reclamation_id: String,
+    session_by_path: bool,
     purge: bool,
     recheck: &'a dyn Fn(&Finding) -> Result<(), String>,
 }
@@ -137,6 +157,7 @@ fn execute_finding(
         finding,
         identity,
         entry,
+        moved_by_path: run.session_by_path || source_cannot_seal(finding.path()),
         reclamation_id: &run.reclamation_id,
     };
     let staged = stage_finding_with_log(request, &mut append, run.recheck);

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use degu_core::oplog::{OpAction, OpOutcome, OpRecord};
+use degu_core::oplog::{ObjectIdentity, OpAction, OpOutcome, OpRecord, PendingState};
 
 use super::{
     active_trash_indices, active_trash_state, reconcile_pending_record, reconciled_trash_info,
@@ -28,6 +28,7 @@ fn op_record_for_test(spec: RecordSpec<'_>) -> OpRecord {
         reclamation_id: spec.reclamation_id.map(str::to_string),
         expected_identity: None,
         destination_parent: None,
+        moved_by_path: false,
         outcome: spec.outcome,
     }
 }
@@ -290,4 +291,41 @@ fn reused_entry_name_supersedes_an_older_pending_restore() {
     let state = active_trash_state(&records);
     assert_eq!(state.indices, vec![2]);
     assert!(state.ambiguous_restores.is_empty());
+}
+
+#[test]
+fn by_path_compares_observed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let entry = dir.path().join("entry");
+    std::fs::create_dir(&entry).unwrap();
+    let actual = ObjectIdentity::capture(&entry).unwrap();
+    let recorded = ObjectIdentity {
+        device: actual.device.wrapping_add(1),
+        ctime_seconds: actual.ctime_seconds - 1,
+        ..actual
+    };
+    let mut record = pending_record_for_test(
+        source.to_str().unwrap(),
+        entry.to_str().unwrap(),
+        Some("run"),
+    );
+    record.expected_identity = Some(recorded);
+    assert_eq!(
+        reconcile_pending_record(&record, &entry),
+        PendingState::AmbiguousIdentity
+    );
+    record.moved_by_path = true;
+    assert_eq!(
+        reconcile_pending_record(&record, &entry),
+        PendingState::Moved
+    );
+    record.expected_identity = Some(ObjectIdentity {
+        inode: actual.inode.wrapping_add(1),
+        ..recorded
+    });
+    assert_eq!(
+        reconcile_pending_record(&record, &entry),
+        PendingState::AmbiguousIdentity
+    );
 }

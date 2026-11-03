@@ -35,12 +35,13 @@ impl Review {
         // review that has already drawn itself and then stops responding.
         let advisories =
             crate::advisory::consult(&collected.advisory, collected.report.findings(), &ctx);
+        let stages_by_path = crate::lifecycle::account_route(&ctx).stages_by_path();
         Ok(Self {
             app: App::new(
                 collected.report,
                 staged,
                 ctx.home,
-                cleanup_blocked(),
+                cleanup_blocked(stages_by_path),
                 advisories,
                 // Also before the alternate screen, and for the same reason as the
                 // advisor above: each assessment walks a tree's metadata. The review
@@ -69,9 +70,7 @@ impl Review {
 /// until `c`, it answers after the reader has already decided everything.
 /// Asked once: another process could provision or break the account while the
 /// review is open, and the command it hands off to checks again anyway.
-fn cleanup_blocked() -> bool {
-    use degu_core::activation::StoreActivationKind;
-
+fn cleanup_blocked(stages_by_path: bool) -> bool {
     // Asked about the anchor a cleanup would open, not the one the account
     // database names: `doctor` reports the platform authority and ignores the
     // mutation seam on purpose, and borrowing its answer here blocked `c` in
@@ -81,11 +80,29 @@ fn cleanup_blocked() -> bool {
     // its store, which `degu doctor` classifies as recovery_required. Asking
     // only whether the call failed let the review offer `c` in exactly the
     // state where running is impossible.
-    match degu_core::activation::check_current_euid_mutation_readiness() {
-        Ok(readiness) => matches!(
-            readiness.activation(),
+    let readiness = degu_core::activation::check_current_euid_mutation_readiness();
+    blocked_by(
+        readiness.as_ref().map(|readiness| readiness.activation()),
+        stages_by_path,
+    )
+}
+
+/// A missing authority is only a block where a mutation would need one: where this
+/// account moves everything by path, `c` runs what `degu clean` runs.
+fn blocked_by(
+    activation: Result<
+        degu_core::activation::StoreActivationKind,
+        &degu_core::activation::StoreActivationError,
+    >,
+    stages_by_path: bool,
+) -> bool {
+    use degu_core::activation::{StoreActivationError, StoreActivationKind};
+    match activation {
+        Ok(kind) => matches!(
+            kind,
             StoreActivationKind::Lost | StoreActivationKind::CorruptOrReplaced
         ),
+        Err(StoreActivationError::NoAuthority { .. }) => !stages_by_path,
         Err(_) => true,
     }
 }
@@ -193,4 +210,32 @@ fn resume(ui: Ui) -> Result<bool> {
         ui.prose("Answer y to go back to the review, or n to stop here.")
     )?;
     crate::commands::prompt::confirm_required("returning to the review requires a terminal")
+}
+
+#[cfg(test)]
+mod blocked_tests {
+    use super::blocked_by;
+    use degu_core::activation::{StoreActivationError, StoreActivationKind};
+
+    fn no_authority() -> StoreActivationError {
+        StoreActivationError::NoAuthority {
+            system: "/system".into(),
+            self_managed: "/self".into(),
+        }
+    }
+
+    #[test]
+    fn path_session_can_clean() {
+        assert!(!blocked_by(Err(&no_authority()), true));
+        assert!(blocked_by(Err(&no_authority()), false));
+    }
+
+    // Moving by path answers a missing authority and nothing else.
+    #[test]
+    fn other_failures_still_block() {
+        let lost = StoreActivationError::NotResumable;
+        assert!(blocked_by(Err(&lost), true));
+        assert!(blocked_by(Ok(StoreActivationKind::Lost), true));
+        assert!(!blocked_by(Ok(StoreActivationKind::Activated), false));
+    }
 }

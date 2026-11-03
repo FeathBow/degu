@@ -95,6 +95,7 @@ impl RestoreRun<'_> {
             trash_entry: &trash_entry,
             original: &target.path,
             destination_parent: target.destination_parent,
+            moved_by_path: target.moved_by_path,
         });
         let outcome = restore_outcome(&restore);
         let final_append = self.append_record(RestoreAppend {
@@ -243,7 +244,10 @@ fn recorded_authorizes(target: &OpRecord, current: &EntryIdentity) -> bool {
         return false;
     };
     match target.outcome {
-        OpOutcome::Ok => current.oplog_identity() == recorded,
+        OpOutcome::Ok => target.identifies(&current.oplog_identity()),
+        OpOutcome::Pending if target.moved_by_path => {
+            current.oplog_identity().same_inode(&recorded)
+        }
         OpOutcome::Pending => current.oplog_identity().same_object(&recorded),
         OpOutcome::Failed { .. } => false,
     }
@@ -283,6 +287,7 @@ struct RestoreEntry<'a> {
     trash_entry: &'a Path,
     original: &'a Path,
     destination_parent: Option<ObjectIdentity>,
+    moved_by_path: bool,
 }
 
 fn restore_entry(request: RestoreEntry<'_>) -> std::result::Result<(), RestoreFailure> {
@@ -297,9 +302,20 @@ fn restore_entry(request: RestoreEntry<'_>) -> std::result::Result<(), RestoreFa
     };
     degu_walk::validate_single_mount_tree(request.trash_entry)
         .map_err(|error| RestoreFailure::at_trash_source(request.trash_entry, error))?;
-    request
-        .identity
-        .rename_verified_into_parent(request.trash_entry, request.original, destination_parent)
+    let moved = if request.moved_by_path {
+        request.identity.rename_by_path_into_parent(
+            request.trash_entry,
+            request.original,
+            destination_parent,
+        )
+    } else {
+        request.identity.rename_verified_into_parent(
+            request.trash_entry,
+            request.original,
+            destination_parent,
+        )
+    };
+    moved
         .map(|_| ())
         .map_err(|error| RestoreFailure::from_rename(request.trash_entry, error))
 }

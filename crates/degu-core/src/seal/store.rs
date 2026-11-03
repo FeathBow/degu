@@ -814,6 +814,59 @@ pub(crate) fn probe_store_parent_backend_for_activation_support(
     }
 }
 
+/// Whether a directory that exists on the way to `path` is positively outside the
+/// certified filesystems, so that nothing could ever be anchored at `path`.
+///
+/// Asks each directory about its backend and nothing else. Authentication asks
+/// about ACLs first, and an NFSv4 mount answers that with `EOPNOTSUPP`, which is
+/// no answer about the backend at all. A component that does not exist yet ends
+/// the walk, since what is above it decided the question; one that cannot be
+/// opened or inspected is an error rather than a guess.
+pub(crate) fn chain_leaves_certified(path: &Path) -> Result<bool, StoreError> {
+    // Following symlinks: this grants nothing, and a home reached through a link
+    // lives on whatever the link leads to.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut current_path = PathBuf::from("/");
+    let mut current = rustix::fs::open("/", flags, Mode::empty())
+        .map_err(|error| io_error(Path::new("/"), error.into()))?;
+    if backend_refused(certify_held_fd_backend(&current), &current_path)? {
+        return Ok(true);
+    }
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let child_path = current_path.join(name);
+        current = match rustix::fs::openat(&current, name, flags, Mode::empty()) {
+            Ok(opened) => opened,
+            Err(rustix::io::Errno::NOENT) => return Ok(false),
+            Err(error) => return Err(io_error(&child_path, error.into())),
+        };
+        if backend_refused(certify_held_fd_backend(&current), &child_path)? {
+            return Ok(true);
+        }
+        current_path = child_path;
+    }
+    Ok(false)
+}
+
+fn backend_refused(
+    certified: Result<crate::backend::CertifiedLocalBackend, crate::backend::CertificationError>,
+    path: &Path,
+) -> Result<bool, StoreError> {
+    match certified {
+        Ok(_) => Ok(false),
+        Err(
+            crate::backend::CertificationError::UnsupportedPlatform
+            | crate::backend::CertificationError::UnsupportedFilesystem,
+        ) => Ok(true),
+        Err(reason) => Err(StoreError::BackendInspection {
+            path: path.to_path_buf(),
+            reason,
+        }),
+    }
+}
+
 pub(crate) fn open_authenticated_parent(
     path: &Path,
 ) -> Result<(OwnedFd, OsString, PathBuf), StoreError> {

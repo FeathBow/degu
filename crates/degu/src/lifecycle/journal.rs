@@ -67,6 +67,7 @@ pub(super) struct TrashRecord<'a> {
     pub(super) reclamation_id: Option<String>,
     pub(super) expected_identity: Option<ObjectIdentity>,
     pub(super) destination_parent: Option<ObjectIdentity>,
+    pub(super) moved_by_path: bool,
     pub(super) outcome: OpOutcome,
 }
 
@@ -81,6 +82,7 @@ pub(super) fn trash_record(request: TrashRecord<'_>) -> OpRecord {
         reclamation_id: request.reclamation_id,
         expected_identity: request.expected_identity,
         destination_parent: request.destination_parent,
+        moved_by_path: request.moved_by_path,
         outcome: request.outcome,
     })
 }
@@ -103,6 +105,7 @@ pub(super) fn purge_record(request: PurgeRecord<'_>) -> OpRecord {
         reclamation_id: request.reclamation_id.map(str::to_string),
         expected_identity: None,
         destination_parent: None,
+        moved_by_path: false,
         outcome: request.outcome,
     })
 }
@@ -147,6 +150,7 @@ pub(super) fn verified_restore_record(request: VerifiedRestoreRecord<'_>) -> OpR
         reclamation_id: Some(request.reclamation_id.to_owned()),
         expected_identity: None,
         destination_parent: None,
+        moved_by_path: false,
         outcome: request.outcome,
     })
 }
@@ -170,6 +174,7 @@ pub(super) fn restore_record(request: RestoreRecord<'_>) -> OpRecord {
         reclamation_id: request.reclamation_id,
         expected_identity: request.expected_identity,
         destination_parent: None,
+        moved_by_path: request.target.moved_by_path,
         outcome: request.outcome,
     })
 }
@@ -184,6 +189,7 @@ struct RecordFields {
     reclamation_id: Option<String>,
     expected_identity: Option<ObjectIdentity>,
     destination_parent: Option<ObjectIdentity>,
+    moved_by_path: bool,
     outcome: OpOutcome,
 }
 
@@ -200,6 +206,7 @@ fn stamped_record(fields: RecordFields) -> OpRecord {
         reclamation_id: fields.reclamation_id,
         expected_identity: fields.expected_identity,
         destination_parent: fields.destination_parent,
+        moved_by_path: fields.moved_by_path,
         outcome: fields.outcome,
     }
 }

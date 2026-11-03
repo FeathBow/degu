@@ -149,6 +149,17 @@ impl DoctorReport {
         }
     }
 
+    /// No anchor can exist here, but something of a sealed store shows, and not
+    /// seeing an anchor does not show one never existed.
+    fn stranded(error: &StoreActivationError) -> Self {
+        Self {
+            status: ReadinessStatus::RecoveryRequired,
+            reason: Some(STRANDED_REASON),
+            remediation: Some(STRANDED_REMEDIATION),
+            ..Self::failed(error)
+        }
+    }
+
     fn failed(error: &StoreActivationError) -> Self {
         let classification = classify_error(error);
         Self {
@@ -175,14 +186,24 @@ impl DoctorReport {
 pub(crate) fn run(json: bool) -> Result<()> {
     let report = match check_current_euid_authority_readiness() {
         Ok(readiness) => DoctorReport::from_readiness(readiness),
-        Err(error @ StoreActivationError::NoAuthority { .. })
-            if degu_core::activation::anchor_chain_unsupported() =>
-        {
-            DoctorReport::path_based(&error)
-        }
+        Err(error @ StoreActivationError::NoAuthority { .. }) => no_authority_report(&error),
         Err(error) => DoctorReport::failed(&error),
     };
     finish_report(&report, print_report(&report, json))
+}
+
+/// Missing authority means different things depending on what a mutation here would
+/// stand on, so this asks the question the mutation asks.
+fn no_authority_report(error: &StoreActivationError) -> DoctorReport {
+    use crate::lifecycle::AccountRoute;
+    let Ok(ctx) = degu_core::ecosystem::DetectCtx::from_process() else {
+        return DoctorReport::failed(error);
+    };
+    match crate::lifecycle::account_route(&ctx) {
+        AccountRoute::Anchorless | AccountRoute::ByPath => DoctorReport::path_based(error),
+        AccountRoute::Stranded(_) => DoctorReport::stranded(error),
+        AccountRoute::Sealed => DoctorReport::failed(error),
+    }
 }
 
 fn finish_report(report: &DoctorReport, print_result: Result<()>) -> Result<()> {
@@ -341,8 +362,16 @@ fn uncertain_selection() -> FailureClassification {
     )
 }
 
+const STRANDED_REASON: &str = "this account's filesystems cannot hold an anchor, but a sealed store or an entry that was not staged by path is visible, so nothing can authenticate it";
+const STRANDED_REMEDIATION: &str = "stop mutation and inspect the store and the trash; check whether another environment holds this account's anchor";
+
 fn classify_error(error: &StoreActivationError) -> FailureClassification {
     match error {
+        StoreActivationError::StrandedStore { .. } => FailureClassification::new(
+            ReadinessStatus::RecoveryRequired,
+            STRANDED_REASON,
+            STRANDED_REMEDIATION,
+        ),
         StoreActivationError::NoAuthority {
             system,
             self_managed,

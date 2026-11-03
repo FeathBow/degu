@@ -53,6 +53,7 @@ fn trash_record(path: PathBuf, entry: PathBuf) -> OpRecord {
         reclamation_id: Some("run".to_string()),
         expected_identity,
         destination_parent,
+        moved_by_path: false,
         outcome: OpOutcome::Ok,
     }
 }

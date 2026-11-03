@@ -150,6 +150,7 @@ pub(crate) fn human_duration(duration: Duration) -> String {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Severity {
+    Note,
     Warning,
     Error,
 }
@@ -161,6 +162,7 @@ pub(crate) enum Severity {
 /// policy for this write and restored afterwards.
 pub(crate) fn print_stderr_note(severity: Severity, text: &str, colors: OutputColors) {
     let (prefix, tone) = match severity {
+        Severity::Note => ("note:", semantic::Tone::Secondary),
         Severity::Warning => ("warning:", semantic::Tone::Review),
         Severity::Error => ("error:", semantic::Tone::Destructive),
     };

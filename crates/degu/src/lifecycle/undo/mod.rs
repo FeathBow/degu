@@ -201,6 +201,11 @@ fn undo_group_verified(
                     error.disposition(),
                     VerifiedUndoFailureDisposition::RecoveryBlocked
                 );
+                report.awaiting_room |= error.is_disk_full()
+                    && !matches!(
+                        error.disposition(),
+                        VerifiedUndoFailureDisposition::NotStarted
+                    );
                 if matches!(
                     error.disposition(),
                     VerifiedUndoFailureDisposition::Terminal(TransactionState::UndoConflict)
@@ -320,7 +325,7 @@ fn block_mixed_group(
     Some(report)
 }
 
-fn projected_paths(home: &Path, entry: &ProductionStagingEntry) -> (PathBuf, PathBuf) {
+pub(super) fn projected_paths(home: &Path, entry: &ProductionStagingEntry) -> (PathBuf, PathBuf) {
     (
         home.join(entry.source_parent().relative_path())
             .join(entry.source_basename()),

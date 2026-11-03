@@ -369,6 +369,29 @@ mod tests {
         adapter_id: &'static str,
     }
 
+    // A command shown to someone with a full disk has to be one the tool really
+    // has, so this is the whole list rather than a sample of it.
+    #[test]
+    fn native_commands_are_known() {
+        let named = all()
+            .iter()
+            .filter_map(|adapter| {
+                let command = adapter.ecosystem().native_cleanup_command()?;
+                Some((adapter.id(), command))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let expected = std::collections::BTreeMap::from([
+            ("apptainer", "apptainer cache clean"),
+            ("ccache", "ccache --clear"),
+            ("conda", "conda clean --all"),
+            ("go-build", "go clean -cache"),
+            ("npm", "npm cache clean --force"),
+            ("pip", "pip cache purge"),
+            ("uv", "uv cache prune"),
+        ]);
+        assert_eq!(named, expected);
+    }
+
     fn fake_executable() -> native::NativeExecutableSelection {
         native::NativeExecutableSelection::explicit(std::path::PathBuf::from("/usr/bin/fake"))
             .unwrap()

@@ -11,6 +11,10 @@ const HASHED_DIRS: [(&str, usize); 3] = [("http", 1), ("http-v2", 1), ("wheels",
 const MAX_SELFCHECK_ENTRIES: usize = 1024;
 
 impl Ecosystem for Pip {
+    fn native_cleanup_command(&self) -> Option<&'static str> {
+        Some("pip cache purge")
+    }
+
     fn id(&self) -> &'static str {
         "pip"
     }

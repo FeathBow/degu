@@ -5,6 +5,10 @@ use std::path::PathBuf;
 pub struct Npm;
 
 impl Ecosystem for Npm {
+    fn native_cleanup_command(&self) -> Option<&'static str> {
+        Some("npm cache clean --force")
+    }
+
     fn id(&self) -> &'static str {
         "npm"
     }

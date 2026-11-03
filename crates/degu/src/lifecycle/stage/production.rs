@@ -551,7 +551,50 @@ fn execute_reserved(
         Err(error)
             if error.disposition()
                 == ForwardFailureDisposition::Terminal(TransactionState::VerifiedCommitted) => {}
+        // Each of these leaves the object at its source with its modes put back, and
+        // the reader can act on that; the transaction and stage only help someone
+        // chasing a real fault.
+        Err(error)
+            if degu_core::room::ran_out_of_room(&error)
+                && matches!(
+                    error.disposition(),
+                    ForwardFailureDisposition::NotStarted
+                        | ForwardFailureDisposition::Terminal(
+                            TransactionState::RolledBack | TransactionState::Restored
+                        )
+                ) =>
+        {
+            return Err((
+                format!(
+                    "no room for its log and sidecar, so it stays where it was: {}",
+                    root_cause(&error)
+                ),
+                error.disposition(),
+            ));
+        }
         Err(error) => {
+            // The move has happened and only its check is left, so the listing can
+            // already say where this came from. The log may have no room for it
+            // either; the session that finishes the check writes it then.
+            if error.disposition() == ForwardFailureDisposition::AwaitingRoom {
+                let record = held.destination_identity().map(|identity| {
+                    trash_record(TrashRecord {
+                        finding,
+                        trash_entry: Some(entry.clone()),
+                        reclamation_id: Some(run.reclamation_id.clone()),
+                        expected_identity: Some(identity),
+                        destination_parent: Some(restore_parent),
+                        outcome: OpOutcome::Ok,
+                    })
+                });
+                if let Err(error) = record.and_then(|record| run.log.append(&record)) {
+                    tracing::warn!(
+                        target: "degu",
+                        %error,
+                        "could not record an entry waiting on its check; the WAL remains authoritative"
+                    );
+                }
+            }
             return Err((
                 format!(
                     "sealed staging transaction {} failed during {}: {}",

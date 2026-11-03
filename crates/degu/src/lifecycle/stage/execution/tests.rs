@@ -36,6 +36,19 @@ fn unverified_destination_reports_its_location_and_manual_recovery() {
     assert!(item.requires_manual_recovery());
 }
 
+/// A log that ran out of room is settled by the next run with room, so the closing
+/// line must not call it manual recovery while its own note says otherwise.
+#[test]
+fn room_block_is_not_manual() {
+    let finding = finding_for_test(PathBuf::from("/cache"), 4096, 2);
+    let short = std::io::Error::from_raw_os_error(libc::ENOSPC).to_string();
+    let item = CleanExecution::recovery_blocked(&finding, None, short);
+    assert!(!item.requires_manual_recovery());
+    let failing = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+    let item = CleanExecution::recovery_blocked(&finding, None, failing);
+    assert!(item.requires_manual_recovery());
+}
+
 /// `purge_failed` is the one state both lifecycles produce, so its name cannot say
 /// which record would restore the entry it left staged. The sealed path's answer is
 /// the WAL; the legacy path's is checked beside its own fixture.

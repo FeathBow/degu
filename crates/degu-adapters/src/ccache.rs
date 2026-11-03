@@ -8,6 +8,10 @@ const RATIONALE: &str =
 pub struct Ccache;
 
 impl Ecosystem for Ccache {
+    fn native_cleanup_command(&self) -> Option<&'static str> {
+        Some("ccache --clear")
+    }
+
     fn id(&self) -> &'static str {
         "ccache"
     }

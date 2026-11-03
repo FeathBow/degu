@@ -18,6 +18,7 @@ pub mod finding;
 pub mod oplog;
 pub mod plan;
 pub mod provision;
+pub mod room;
 pub mod safety;
 pub mod seal;
 pub mod staging;

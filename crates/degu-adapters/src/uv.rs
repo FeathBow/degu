@@ -78,6 +78,10 @@ fn require_absolute_normalized_root(path: &Path) -> Result<(), NativeCapabilityE
 pub const CACHE_RATIONALE: &str = "uv download/build cache; uv coordinates cache mutations with locks and documents that editing the cache directly is never safe, so degu clean leaves it alone and choosing it in the review never prunes it. The explicit action is degu reclaim uv, which drives uv's own prune and accepts uv 0.12.3 only; it deletes through uv, so nothing reaches degu's trash and degu undo cannot restore it -- see degu reclaim uv --help. Installed environments unaffected.";
 
 impl Ecosystem for Uv {
+    fn native_cleanup_command(&self) -> Option<&'static str> {
+        Some("uv cache prune")
+    }
+
     fn id(&self) -> &'static str {
         "uv"
     }

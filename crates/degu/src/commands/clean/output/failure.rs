@@ -1,5 +1,6 @@
 use crate::lifecycle::{CleanExecution, CleanExecutionFailure};
 use crate::presentation::{Severity, escape_terminal_text};
+use degu_core::room::says_out_of_room;
 use std::path::Path;
 
 pub(super) fn note(item: &CleanExecution) -> Option<(Severity, String)> {
@@ -27,6 +28,18 @@ fn render(path: &Path, failure: CleanExecutionFailure<'_>) -> (Severity, String)
                 escape_terminal_text(reason)
             ),
         ),
+        CleanExecutionFailure::RecoveryBlocked { entry, reason } if says_out_of_room(reason) => (
+            Severity::Error,
+            format!(
+                "ran out of room writing the log for {path}{}, so this run stopped and has not \
+                 settled whether it moved. Free some space: the next degu command settles it \
+                 before doing anything else, and says so if it cannot: {}",
+                entry
+                    .map(|entry| format!(" at {}", escaped_path(entry)))
+                    .unwrap_or_default(),
+                escape_terminal_text(reason)
+            ),
+        ),
         CleanExecutionFailure::RecoveryBlocked { entry, reason } => (
             Severity::Error,
             match entry {
@@ -44,7 +57,7 @@ fn render(path: &Path, failure: CleanExecutionFailure<'_>) -> (Severity, String)
         CleanExecutionFailure::AwaitingRoom { entry, reason } => (
             Severity::Error,
             format!(
-                "moved {path}{}, but there is no room to finish checking it, so quota is unchanged. It stays staged: free some space, and the next degu clean, undo or trash purge finishes the check first: {}",
+                "moved {path}{}, but there is no room to finish checking it, so nothing was freed. It stays staged: free some space, and the next degu clean, undo or trash purge finishes the check first: {}",
                 entry
                     .map(|entry| format!(" to {}", escaped_path(entry)))
                     .unwrap_or_default(),
@@ -198,6 +211,9 @@ mod tests {
         assert!(waiting.contains("no room to finish checking it"));
         assert!(waiting.contains("moved /cache to /trash/0001-cache,"));
         assert!(!waiting.contains("manual recovery"));
+        // The entry and its log took room to write, so "unchanged" was not true.
+        assert!(waiting.contains("so nothing was freed"));
+        assert!(!waiting.contains("quota is unchanged"));
 
         let (severity, projection) = render(
             Path::new("/cache"),
@@ -218,5 +234,60 @@ mod tests {
         );
         assert!(matches!(severity, Severity::Warning));
         assert!(purged.contains("deletion is complete and cannot be undone"));
+    }
+
+    /// How far a run got is what a failed log append cannot say, so this says that
+    /// and claims neither a move nor a rollback. A failure that is not a shortage is
+    /// not settled by freeing space, and keeps the manual text.
+    #[test]
+    fn blocked_by_room_claims_nothing() {
+        let short = std::io::Error::from_raw_os_error(libc::EDQUOT).to_string();
+        let (severity, blocked) = render(
+            Path::new("/cache"),
+            CleanExecutionFailure::RecoveryBlocked {
+                entry: Some(Path::new("/trash/0001-cache")),
+                reason: &short,
+            },
+        );
+        assert!(matches!(severity, Severity::Error));
+        assert!(
+            blocked.contains("for /cache at /trash/0001-cache,"),
+            "{blocked}"
+        );
+        assert!(
+            blocked.contains("has not settled whether it moved"),
+            "{blocked}"
+        );
+        assert!(
+            blocked.contains("next degu command settles it"),
+            "{blocked}"
+        );
+        for claim in [
+            "manual recovery",
+            "Do not run undo",
+            "not moved",
+            "rolled back",
+        ] {
+            assert!(!blocked.contains(claim), "{claim}: {blocked}");
+        }
+
+        let (_, without_entry) = render(
+            Path::new("/cache"),
+            CleanExecutionFailure::RecoveryBlocked {
+                entry: None,
+                reason: &short,
+            },
+        );
+        assert!(without_entry.contains("for /cache,"), "{without_entry}");
+
+        let failing = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+        let (_, other) = render(
+            Path::new("/cache"),
+            CleanExecutionFailure::RecoveryBlocked {
+                entry: Some(Path::new("/trash/0001-cache")),
+                reason: &failing,
+            },
+        );
+        assert!(other.contains("manual recovery"), "{other}");
     }
 }

@@ -85,6 +85,32 @@ pub(super) fn trash_record(request: TrashRecord<'_>) -> OpRecord {
     })
 }
 
+/// A staged entry the WAL holds and the log has no record of.
+pub(super) struct RepairRecord {
+    pub(super) path: PathBuf,
+    pub(super) bytes_allocated: u64,
+    pub(super) inodes: u64,
+    pub(super) trash_entry: PathBuf,
+    pub(super) reclamation_id: String,
+    pub(super) expected_identity: ObjectIdentity,
+    pub(super) destination_parent: Option<ObjectIdentity>,
+}
+
+pub(super) fn repair_record(request: RepairRecord) -> OpRecord {
+    stamped_record(RecordFields {
+        command: "clean".to_string(),
+        action: OpAction::Trash,
+        path: request.path,
+        bytes_allocated: request.bytes_allocated,
+        inodes: request.inodes,
+        trash_entry: Some(request.trash_entry),
+        reclamation_id: Some(request.reclamation_id),
+        expected_identity: Some(request.expected_identity),
+        destination_parent: request.destination_parent,
+        outcome: OpOutcome::Ok,
+    })
+}
+
 pub(super) struct PurgeRecord<'a> {
     pub(super) command: &'a str,
     pub(super) entry: &'a Path,

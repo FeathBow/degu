@@ -178,6 +178,10 @@ fn package_candidate(
 }
 
 impl Ecosystem for Conda {
+    fn native_cleanup_command(&self) -> Option<&'static str> {
+        Some("conda clean --all")
+    }
+
     fn id(&self) -> &'static str {
         ECOSYSTEM_ID
     }

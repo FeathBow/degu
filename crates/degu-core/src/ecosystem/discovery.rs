@@ -50,6 +50,12 @@ pub trait Ecosystem: Send + Sync {
         false
     }
 
+    /// The tool's own command for shrinking its cache, when it has one. Only ever
+    /// shown, to a reader who has to free room without degu; degu does not run it.
+    fn native_cleanup_command(&self) -> Option<&'static str> {
+        None
+    }
+
     fn relocations(&self) -> Vec<Relocation> {
         Vec::new()
     }

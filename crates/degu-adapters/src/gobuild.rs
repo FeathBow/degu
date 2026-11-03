@@ -8,6 +8,10 @@ const RATIONALE: &str =
 pub struct Gobuild;
 
 impl Ecosystem for Gobuild {
+    fn native_cleanup_command(&self) -> Option<&'static str> {
+        Some("go clean -cache")
+    }
+
     fn id(&self) -> &'static str {
         "go-build"
     }

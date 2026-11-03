@@ -18,6 +18,7 @@ pub(crate) mod quota;
 pub(crate) mod reclaim;
 mod regions;
 pub(crate) mod relocate;
+pub(crate) mod room;
 pub(crate) mod scan;
 mod scope;
 mod setup;

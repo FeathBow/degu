@@ -5,6 +5,10 @@ use std::path::PathBuf;
 pub struct Apptainer;
 
 impl Ecosystem for Apptainer {
+    fn native_cleanup_command(&self) -> Option<&'static str> {
+        Some("apptainer cache clean")
+    }
+
     fn id(&self) -> &'static str {
         "apptainer"
     }

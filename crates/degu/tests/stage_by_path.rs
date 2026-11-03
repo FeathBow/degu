@@ -1,10 +1,11 @@
 //! The path-based lifecycle, and the route that decides when it applies.
 //!
 //! NFS and Lustre refuse `RENAME_NOREPLACE` and report no certified backend, and
-//! neither can be arranged here, so three debug-only seams stand in for them: one
-//! forces the rename fallback, one makes the account's anchor impossible, and one
-//! names the sources that cannot be sealed. Permanent deletion is covered here
-//! because the real filesystems have only run the reversible half.
+//! neither can be arranged here, so debug-only seams stand in for them: one forces
+//! the rename fallback, one makes the account's anchor impossible, one names the
+//! sources that cannot be sealed, and on macOS one stands in for file handles.
+//! Permanent deletion is covered here because the real filesystems have only run the
+//! reversible half.
 
 #[path = "support/mod.rs"]
 mod support;
@@ -119,6 +120,25 @@ impl Anchorless {
         this
     }
 
+    /// Home and state under no shared directory this user owns. A source then routes
+    /// to `.degu-trash`, as one on another mount does, and `/var/tmp` is how to get
+    /// that from one mount: nobody owns it who would run this. Running as its owner
+    /// there is nothing to show.
+    fn apart() -> Option<Self> {
+        let shared = Path::new("/var/tmp");
+        if std::fs::metadata(shared).ok()?.uid() == rustix::process::geteuid().as_raw() {
+            return None;
+        }
+        let this = Self {
+            home: tempfile::tempdir_in(shared).ok()?,
+            state: tempfile::tempdir_in(shared).ok()?,
+        };
+        for directory in [this.home.path(), this.state.path()] {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Some(this)
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         Command::new(assert_cmd::cargo::cargo_bin("degu"))
             .env_clear()
@@ -185,7 +205,7 @@ impl Anchorless {
     /// Whether this filesystem gave the last entry a handle. Overlay does not, and
     /// what follows from having one cannot be shown there.
     fn has_handles(&self) -> bool {
-        last_handle(&self.ops()).is_some()
+        handle_recorded(&self.ops())
     }
 
     /// Mutations are refused, for the reason given, and the object stays.
@@ -216,10 +236,22 @@ fn edit_log(log: &Path, edit: impl Fn(&mut serde_json::Value)) {
     std::fs::write(log, lines).unwrap();
 }
 
-fn last_handle(log: &Path) -> Option<serde_json::Value> {
+/// Whether the last record has a handle. On macOS the stand-in always gives one, so
+/// there a record without one means staging stopped recording it.
+fn handle_recorded(log: &Path) -> bool {
     let text = std::fs::read_to_string(log).unwrap();
-    let last: serde_json::Value = serde_json::from_str(text.lines().last()?).unwrap();
-    last.get("object_handle").cloned()
+    let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    let recorded = last["object_handle"].is_object() && last["parent_handle"].is_object();
+    assert!(recorded || !cfg!(target_vendor = "apple"), "{last:#}");
+    recorded
+}
+
+/// Leave the log as a crash between the move and its final record would.
+fn keep_pending_line(log: &Path) {
+    let text = std::fs::read_to_string(log).unwrap();
+    let pending = text.lines().next().unwrap();
+    assert!(pending.contains("\"outcome\":\"pending\""), "{pending}");
+    std::fs::write(log, format!("{pending}\n")).unwrap();
 }
 
 /// What a reused inode number looks like to a log: the identity it recorded still
@@ -347,6 +379,49 @@ fn reused_inode_strands_account() {
     assert!(!cache.exists());
 }
 
+/// The directory an entry goes back into is held to its handle too, so a new one made
+/// at the same path gets nothing put in it.
+#[test]
+fn replaced_parent_refuses() {
+    let account = Anchorless::new();
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    if !account.has_handles() {
+        return;
+    }
+    let parent = cache.parent().unwrap();
+    std::fs::rename(parent, account.home.path().join("parent-aside")).unwrap();
+    std::fs::create_dir_all(parent).unwrap();
+
+    let output = account.run(&["undo"]);
+    assert!(!output.status.success());
+    assert!(!cache.exists());
+    assert!(account.staged().is_dir());
+}
+
+/// A crash can leave only the pending line. It is compared by handle too, so another
+/// node numbering the device differently does not stop the restore.
+#[test]
+fn pending_other_device_restores() {
+    let account = Anchorless::new();
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    if !account.has_handles() {
+        return;
+    }
+    keep_pending_line(&account.ops());
+    account.edit_ops(|record| {
+        for field in ["expected_identity", "destination_parent"] {
+            if record[field].is_object() {
+                record[field]["device"] = 4242.into();
+            }
+        }
+    });
+
+    account.ok(&["undo"]);
+    assert!(cache.join("http-v2/a/body").is_file());
+}
+
 /// An object the log says nothing about may be sealed, and the absence of a sealed
 /// record is not evidence: its projection may be what went missing.
 #[test]
@@ -428,6 +503,70 @@ fn registered_root_needs_evidence() {
     std::fs::create_dir(&other).unwrap();
 
     account.stranded(&other, "not shown by this account's log");
+}
+
+/// The first clean to use a cross-mount root takes it on trust from nothing: this
+/// state directory's gate has never listed it. Staying out leaves both accounts' own
+/// entries restorable, where joining would strand them behind each other.
+#[test]
+fn new_root_proves_objects() {
+    let Some(account) = Anchorless::apart() else {
+        return;
+    };
+    let cache = make_cache(account.home.path(), "pip");
+    let root = account.home.path().join(".degu-trash");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let foreign = root.join("0001-from-elsewhere");
+    std::fs::create_dir(&foreign).unwrap();
+
+    let output = account.run(&["clean", "--only", "pip", "--yes"]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{said}");
+    assert!(said.contains("not shown by this account's log"), "{said}");
+    assert!(cache.exists());
+    assert!(foreign.is_dir());
+    let registry = account.state.path().join("degu/trashroots");
+    assert!(!std::fs::read_to_string(registry).is_ok_and(|text| text.contains(".degu-trash")));
+}
+
+/// Staging into a root takes its lock even when the session had not heard of it.
+#[test]
+fn first_stage_takes_lock() {
+    let Some(account) = Anchorless::apart() else {
+        return;
+    };
+    let cache = make_cache(account.home.path(), "pip");
+    let held = std::fs::File::create(account.home.path().join(".degu-trash.lock")).unwrap();
+    held.try_lock().unwrap();
+
+    let output = account.run(&["clean", "--only", "pip", "--yes"]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{said}");
+    assert!(said.contains("holds the lock on trash root"), "{said}");
+    assert!(cache.exists());
+}
+
+/// All of it on a root that really is apart from the state directory.
+#[test]
+fn apart_root_round_trips() {
+    let Some(account) = Anchorless::apart() else {
+        return;
+    };
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    assert!(account.home.path().join(".degu-trash/0001-pip").is_dir());
+    assert!(account.home.path().join(".degu-trash.lock").is_file());
+    account.ok(&["undo"]);
+    assert!(cache.join("http-v2/a/body").is_file());
 }
 
 /// A session under another state directory shares no mutation lock with this one,
@@ -744,7 +883,7 @@ fn reused_inode_stays_put() {
     };
     let by_path = account.seed("go-build");
     account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
-    if last_handle(&account.ops()).is_none() {
+    if !handle_recorded(&account.ops()) {
         return;
     }
     edit_log(&account.ops(), forge_handle);
@@ -763,6 +902,27 @@ fn reused_inode_stays_put() {
     );
 }
 
+/// With only the pending line, the same: the comparison a crash leaves to reconcile
+/// must not take the object found for the object staged.
+#[test]
+fn pending_forged_stays() {
+    let Some(account) = Mixed::new() else {
+        return;
+    };
+    let by_path = account.seed("go-build");
+    account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
+    if !handle_recorded(&account.ops()) {
+        return;
+    }
+    let entry = staged_entry(&account.ops());
+    keep_pending_line(&account.ops());
+    edit_log(&account.ops(), forge_handle);
+
+    let refused = account.undo_output(&by_path);
+    assert!(!by_path.exists(), "{refused:?}");
+    assert!(entry.exists());
+}
+
 /// The same aged entry with its own handle does expire, so the test above shows the
 /// comparison and not an expiry that never ran.
 #[test]
@@ -772,7 +932,7 @@ fn matching_handle_expires() {
     };
     let by_path = account.seed("go-build");
     account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
-    if last_handle(&account.ops()).is_none() {
+    if !handle_recorded(&account.ops()) {
         return;
     }
     let entry = staged_entry(&account.ops());
@@ -793,7 +953,7 @@ fn inode_really_returns() {
     };
     let by_path = account.seed("go-build");
     account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
-    if last_handle(&account.ops()).is_none() {
+    if !handle_recorded(&account.ops()) {
         return;
     }
     let entry = staged_entry(&account.ops());

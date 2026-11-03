@@ -214,13 +214,13 @@ fn staged_without_marker(ctx: &DetectCtx) -> Option<String> {
             ));
         }
     };
-    records
-        .iter()
-        .filter(|record| {
-            record.action == degu_core::oplog::OpAction::Trash
-                && !record.moved_by_path
-                && !matches!(record.outcome, degu_core::oplog::OpOutcome::Failed { .. })
-        })
+    // Only what each entry's last record says: a name is reused once its entry has
+    // been restored or purged, and an old line about it says nothing about now.
+    super::reconcile::active_trash_state(&records)
+        .indices
+        .into_iter()
+        .map(|index| &records[index])
+        .filter(|record| !record.moved_by_path)
         .filter_map(|record| record.trash_entry.as_deref())
         .find(|entry| super::reconcile::probe_exists_no_follow(entry))
         .map(|entry| {

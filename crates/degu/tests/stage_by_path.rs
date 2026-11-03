@@ -332,6 +332,24 @@ fn unmarked_entry_strands_account() {
     assert!(!cache.exists());
 }
 
+/// A name is reused once its entry is gone. Lines from before the marker existed,
+/// about an entry long since restored, say nothing about the entry there now.
+#[test]
+fn old_line_leaves_reused_name() {
+    let account = Anchorless::new();
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    account.ok(&["undo"]);
+    account.edit_ops(|record| {
+        record.as_object_mut().unwrap().remove("moved_by_path");
+    });
+
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    assert!(account.staged().is_dir());
+    account.ok(&["undo"]);
+    assert!(cache.join("http-v2/a/body").is_file());
+}
+
 /// A long name has to be refused before anything moves, on this route as on the
 /// sealed one. It used to be asked only after the backend, which refused first.
 #[test]

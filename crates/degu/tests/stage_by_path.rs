@@ -671,6 +671,32 @@ fn named_purge_stays_listed() {
     assert!(entry.is_dir());
 }
 
+/// A log line can spell a root another way than the registry does, through a symlink a
+/// scratch path has on some nodes. It is still one lock, and a second open of the file
+/// would refuse this session against itself.
+#[test]
+fn root_spelling_changes() {
+    let Some(account) = Anchorless::apart() else {
+        return;
+    };
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    if !account.has_handles() {
+        return;
+    }
+    let link = account.state.path().join("home-link");
+    std::os::unix::fs::symlink(account.home.path(), &link).unwrap();
+    let spelled = link.join(".degu-trash/0001-pip");
+    account.edit_ops(|record| {
+        if record["trash_entry"].is_string() {
+            record["trash_entry"] = spelled.to_str().unwrap().into();
+        }
+    });
+
+    account.ok(&["undo"]);
+    assert!(cache.join("http-v2/a/body").is_file());
+}
+
 /// A root that cannot be locked is no reason to stop a session that does nothing there,
 /// but nothing happens in it either. Without the lock a restore's source is not private,
 /// and another node could be reusing the name it is about to unlink.

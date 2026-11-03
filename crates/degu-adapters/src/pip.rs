@@ -1,4 +1,6 @@
-use degu_core::ecosystem::{DetectCtx, Ecosystem, Relocation, Root, RootOutcome, ScanOutcome};
+use degu_core::ecosystem::{
+    CleanupHint, DetectCtx, Ecosystem, Relocation, Root, RootOutcome, ScanOutcome,
+};
 use degu_core::finding::{FindingFacts, FindingKind, Ownership, Recovery, RegenCost};
 use std::path::{Path, PathBuf};
 
@@ -11,8 +13,12 @@ const HASHED_DIRS: [(&str, usize); 3] = [("http", 1), ("http-v2", 1), ("wheels",
 const MAX_SELFCHECK_ENTRIES: usize = 1024;
 
 impl Ecosystem for Pip {
-    fn native_cleanup_command(&self) -> Option<&'static str> {
-        Some("pip cache purge")
+    fn cleanup_hint(&self) -> Option<CleanupHint> {
+        Some(CleanupHint {
+            command: "pip cache purge",
+            covers: FindingKind::PackageCache,
+            effect: "the next install downloads it again",
+        })
     }
 
     fn id(&self) -> &'static str {

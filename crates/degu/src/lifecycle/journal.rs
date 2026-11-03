@@ -63,6 +63,9 @@ pub(super) fn isolate_partial_tail(file: &mut std::fs::File) -> std::io::Result<
 
 pub(super) struct TrashRecord<'a> {
     pub(super) finding: &'a Finding,
+    /// Where the entry came from, which a sealed record has to spell as the WAL
+    /// projects it rather than as discovery found it.
+    pub(super) path: &'a Path,
     pub(super) trash_entry: Option<PathBuf>,
     pub(super) reclamation_id: Option<String>,
     pub(super) expected_identity: Option<ObjectIdentity>,
@@ -74,7 +77,7 @@ pub(super) fn trash_record(request: TrashRecord<'_>) -> OpRecord {
     stamped_record(RecordFields {
         command: "clean".to_string(),
         action: OpAction::Trash,
-        path: request.finding.path().to_path_buf(),
+        path: request.path.to_path_buf(),
         bytes_allocated: request.finding.bytes_allocated(),
         inodes: request.finding.inodes(),
         trash_entry: request.trash_entry,

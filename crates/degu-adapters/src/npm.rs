@@ -1,12 +1,18 @@
-use degu_core::ecosystem::{DetectCtx, Ecosystem, Relocation, Root, RootOutcome, ScanOutcome};
+use degu_core::ecosystem::{
+    CleanupHint, DetectCtx, Ecosystem, Relocation, Root, RootOutcome, ScanOutcome,
+};
 use degu_core::finding::{FindingFacts, FindingKind, Ownership, Recovery, RegenCost};
 use std::path::PathBuf;
 
 pub struct Npm;
 
 impl Ecosystem for Npm {
-    fn native_cleanup_command(&self) -> Option<&'static str> {
-        Some("npm cache clean --force")
+    fn cleanup_hint(&self) -> Option<CleanupHint> {
+        Some(CleanupHint {
+            command: "npm cache clean --force",
+            covers: FindingKind::PackageCache,
+            effect: "the next install downloads it again",
+        })
     }
 
     fn id(&self) -> &'static str {

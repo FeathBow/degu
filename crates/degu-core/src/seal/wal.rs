@@ -63,6 +63,10 @@ thread_local! {
     /// The errno the next frame sync of a leased WAL on this thread fails with.
     pub(crate) static FAIL_NEXT_SYNC: std::cell::Cell<Option<i32>> =
         const { std::cell::Cell::new(None) };
+    /// How many more writes of a leased WAL on this thread succeed, and the errno the
+    /// one after them fails with, having written nothing.
+    pub(crate) static FAIL_WRITE_AFTER: std::cell::Cell<Option<(u32, i32)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The append limit a resumed WAL is held to.
@@ -2920,6 +2924,14 @@ impl RecoverySession {
 
 impl Write for RecoverySession {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        match FAIL_WRITE_AFTER.with(std::cell::Cell::take) {
+            Some((0, errno)) => return Err(io::Error::from_raw_os_error(errno)),
+            Some((left, errno)) => {
+                FAIL_WRITE_AFTER.with(|next| next.set(Some((left - 1, errno))));
+            }
+            None => {}
+        }
         self.lock.as_file_mut().write(bytes)
     }
 

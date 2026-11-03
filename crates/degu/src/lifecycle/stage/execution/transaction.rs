@@ -118,6 +118,7 @@ pub(in crate::lifecycle::stage) fn stage_finding_with_log(
 
     let pending = trash_record(TrashRecord {
         finding: request.finding,
+        path: request.finding.path(),
         trash_entry: Some(request.entry.clone()),
         outcome: OpOutcome::Pending,
         reclamation_id: Some(request.reclamation_id.to_string()),
@@ -135,6 +136,7 @@ pub(in crate::lifecycle::stage) fn stage_finding_with_log(
     let outcome = commit_verified(&request, destination_parent, recheck);
     let final_record = trash_record(TrashRecord {
         finding: request.finding,
+        path: request.finding.path(),
         trash_entry: Some(request.entry.clone()),
         outcome: clean_op_outcome(&outcome),
         reclamation_id: Some(request.reclamation_id.to_string()),
@@ -352,6 +354,7 @@ fn release_failed_reservation(request: &StageRequest<'_>, reason: String) -> Str
 pub(crate) fn record_clean_failure(request: CleanFailure<'_>) -> CleanExecution {
     let record = trash_record(TrashRecord {
         finding: request.finding,
+        path: request.finding.path(),
         trash_entry: None,
         outcome: OpOutcome::Failed {
             reason: request.reason.clone(),

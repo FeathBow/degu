@@ -7,7 +7,7 @@ use degu_core::authority::TransactionState;
 use degu_core::backend::HeldTreePolicyAssessmentOutcome;
 use degu_core::ecosystem::DetectCtx;
 use degu_core::finding::Finding;
-use degu_core::oplog::{ObjectIdentity, OpOutcome};
+use degu_core::oplog::{ObjectIdentity, OpOutcome, OpRecord};
 use degu_core::seal::wal::{ProductionAssociation, StagingLocator, TransactionId};
 use degu_core::staging::{
     ForwardFailureDisposition, ForwardStagingRequest, ReadyStagingEngine,
@@ -405,6 +405,32 @@ pub(super) fn execute(
     }
 }
 
+struct SealedRecord<'a> {
+    finding: &'a Finding,
+    policy: &'a PreparedPolicy,
+    entry: &'a Path,
+    reclamation_id: &'a str,
+    identity: ObjectIdentity,
+    restore_parent: ObjectIdentity,
+}
+
+/// The log's record of a sealed stage, in the spelling the WAL projects. A finding
+/// keeps the spelling discovery reached it by, which differs when a cache directory
+/// is a symlink, as it often is on a machine with a small home. Undo compares these
+/// literally to tell a sealed entry from a legacy one, so a record in the finding's
+/// spelling reads as a group it refuses to touch.
+fn sealed_record(request: SealedRecord<'_>) -> OpRecord {
+    trash_record(TrashRecord {
+        finding: request.finding,
+        path: &request.policy.canonical_source,
+        trash_entry: Some(request.entry.to_path_buf()),
+        reclamation_id: Some(request.reclamation_id.to_owned()),
+        expected_identity: Some(request.identity),
+        destination_parent: Some(request.restore_parent),
+        outcome: OpOutcome::Ok,
+    })
+}
+
 fn execute_reserved(
     run: &mut ProductionRun<'_>,
     finding: &Finding,
@@ -578,13 +604,13 @@ fn execute_reserved(
             // either; the session that finishes the check writes it then.
             if error.disposition() == ForwardFailureDisposition::AwaitingRoom {
                 let record = held.destination_identity().map(|identity| {
-                    trash_record(TrashRecord {
+                    sealed_record(SealedRecord {
                         finding,
-                        trash_entry: Some(entry.clone()),
-                        reclamation_id: Some(run.reclamation_id.clone()),
-                        expected_identity: Some(identity),
-                        destination_parent: Some(restore_parent),
-                        outcome: OpOutcome::Ok,
+                        policy,
+                        entry: &entry,
+                        reclamation_id: &run.reclamation_id,
+                        identity,
+                        restore_parent,
                     })
                 });
                 if let Err(error) = record.and_then(|record| run.log.append(&record)) {
@@ -642,13 +668,13 @@ fn execute_reserved(
         )
     })?;
     let reservation_cleanup_failure = held.release().err().map(|error| error.to_string());
-    let record = trash_record(TrashRecord {
+    let record = sealed_record(SealedRecord {
         finding,
-        trash_entry: Some(entry.clone()),
-        reclamation_id: Some(run.reclamation_id.clone()),
-        expected_identity: Some(current_identity),
-        destination_parent: Some(restore_parent),
-        outcome: OpOutcome::Ok,
+        policy,
+        entry: &entry,
+        reclamation_id: &run.reclamation_id,
+        identity: current_identity,
+        restore_parent,
     });
     let jsonl_projection_failure = run.log.append(&record).err().map(|error| error.to_string());
     let purged = if let Some(request) = purge_request {

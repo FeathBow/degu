@@ -597,3 +597,87 @@ fn log_repair_skips_strangers() {
         "a record names the stranger"
     );
 }
+
+/// The platform's cache directory is a symlink, as it often is where the home is small.
+/// The finding keeps that spelling and the WAL resolves it, and a record in the
+/// finding's spelling made undo call one sealed entry a mixed group and refuse it.
+struct LinkedCache {
+    fixture: SealedUndo,
+    linked: PathBuf,
+    real: PathBuf,
+}
+
+impl LinkedCache {
+    fn new() -> Option<Self> {
+        let fixture = SealedUndo::new()?;
+        let parent = fixture.cache.parent().unwrap().to_path_buf();
+        let real_parent = fixture.home.path().join("real-cache");
+        std::fs::rename(&parent, &real_parent).unwrap();
+        std::os::unix::fs::symlink(&real_parent, &parent).unwrap();
+        let real = real_parent.join(fixture.cache.file_name().unwrap());
+        Some(Self {
+            linked: fixture.cache.clone(),
+            real,
+            fixture,
+        })
+    }
+
+    fn staged(&self) {
+        let staged = self.fixture.run(&["clean", "--yes", "--json"]);
+        assert!(
+            staged.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&staged.stderr)
+        );
+        assert!(!self.real.exists());
+        assert_eq!(self.fixture.entry_count(), 1);
+    }
+}
+
+#[test]
+fn linked_cache_undoes() {
+    let Some(linked) = LinkedCache::new() else {
+        return;
+    };
+    linked.staged();
+
+    let undone = linked.fixture.run(&["undo", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&undone.stdout).unwrap();
+    assert!(report["failed"].as_array().unwrap().is_empty(), "{report}");
+    assert_eq!(report["restored"].as_array().unwrap().len(), 1, "{report}");
+    assert!(undone.status.success());
+    assert!(linked.real.join("blob.bin").is_file());
+    assert!(linked.linked.join("blob.bin").is_file());
+    assert_eq!(linked.fixture.entry_count(), 0);
+}
+
+/// The record names where the data is, and a selector can still say it the way the
+/// reader knows it: through the link.
+#[test]
+fn linked_cache_selects() {
+    let Some(linked) = LinkedCache::new() else {
+        return;
+    };
+    linked.staged();
+    assert_eq!(
+        linked.fixture.first_origin().as_deref(),
+        Some(
+            std::fs::canonicalize(linked.real.parent().unwrap())
+                .unwrap()
+                .join(linked.real.file_name().unwrap())
+                .as_path()
+        )
+    );
+
+    let purged = linked.fixture.run(&[
+        "trash",
+        "purge",
+        "--path",
+        linked.linked.to_str().unwrap(),
+        "--yes",
+        "--json",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&purged.stdout).unwrap();
+    assert_eq!(report["purged"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(linked.fixture.entry_count(), 0);
+}

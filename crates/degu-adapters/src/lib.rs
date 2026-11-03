@@ -369,25 +369,32 @@ mod tests {
         adapter_id: &'static str,
     }
 
-    // A command shown to someone with a full disk has to be one the tool really
-    // has, so this is the whole list rather than a sample of it.
+    // A command shown to someone with a full disk has to be one the tool really has,
+    // and must not break what still uses the cache. `conda clean --all` includes
+    // `--packages`, which by conda's own documentation does not check environments it
+    // has not registered for symlinks back into the cache. This is the whole list
+    // rather than a sample of it, so a new entry has to be looked at.
     #[test]
-    fn native_commands_are_known() {
+    fn cleanup_hints_are_known() {
+        use degu_core::finding::FindingKind::{BuildArtifact, ContainerCache, PackageCache};
         let named = all()
             .iter()
             .filter_map(|adapter| {
-                let command = adapter.ecosystem().native_cleanup_command()?;
-                Some((adapter.id(), command))
+                let hint = adapter.ecosystem().cleanup_hint()?;
+                Some((adapter.id(), (hint.command, hint.covers)))
             })
             .collect::<std::collections::BTreeMap<_, _>>();
         let expected = std::collections::BTreeMap::from([
-            ("apptainer", "apptainer cache clean"),
-            ("ccache", "ccache --clear"),
-            ("conda", "conda clean --all"),
-            ("go-build", "go clean -cache"),
-            ("npm", "npm cache clean --force"),
-            ("pip", "pip cache purge"),
-            ("uv", "uv cache prune"),
+            ("apptainer", ("apptainer cache clean", ContainerCache)),
+            ("ccache", ("ccache --clear", BuildArtifact)),
+            (
+                "conda",
+                ("conda clean --tarballs --index-cache", PackageCache),
+            ),
+            ("go-build", ("go clean -cache", BuildArtifact)),
+            ("npm", ("npm cache clean --force", PackageCache)),
+            ("pip", ("pip cache purge", PackageCache)),
+            ("uv", ("uv cache prune", PackageCache)),
         ]);
         assert_eq!(named, expected);
     }

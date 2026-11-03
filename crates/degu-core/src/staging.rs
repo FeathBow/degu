@@ -608,6 +608,13 @@ impl VerifiedUndoError {
             .downcast_ref::<crate::staging::recovery::RecoveryRebindError>()
             .is_some_and(crate::staging::recovery::RecoveryRebindError::is_disk_full)
     }
+
+    /// The undo got past its intent and ran out of room, for its scratch or for the
+    /// WAL itself, so startup recovery has to finish it before anything else can run.
+    pub fn waits_for_room(&self) -> bool {
+        self.disposition == VerifiedUndoFailureDisposition::RecoveryBlocked
+            && crate::room::ran_out_of_room(self)
+    }
 }
 
 impl ForwardRecoveryError {

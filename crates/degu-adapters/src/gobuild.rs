@@ -1,4 +1,6 @@
-use degu_core::ecosystem::{DetectCtx, Ecosystem, Relocation, Root, RootOutcome, ScanOutcome};
+use degu_core::ecosystem::{
+    CleanupHint, DetectCtx, Ecosystem, Relocation, Root, RootOutcome, ScanOutcome,
+};
 use degu_core::finding::{FindingFacts, FindingKind, Ownership, Recovery, RegenCost};
 use std::path::PathBuf;
 
@@ -8,8 +10,12 @@ const RATIONALE: &str =
 pub struct Gobuild;
 
 impl Ecosystem for Gobuild {
-    fn native_cleanup_command(&self) -> Option<&'static str> {
-        Some("go clean -cache")
+    fn cleanup_hint(&self) -> Option<CleanupHint> {
+        Some(CleanupHint {
+            command: "go clean -cache",
+            covers: FindingKind::BuildArtifact,
+            effect: "the next build compiles it again",
+        })
     }
 
     fn id(&self) -> &'static str {

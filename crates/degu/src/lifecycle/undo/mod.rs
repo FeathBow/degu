@@ -201,11 +201,7 @@ fn undo_group_verified(
                     error.disposition(),
                     VerifiedUndoFailureDisposition::RecoveryBlocked
                 );
-                report.awaiting_room |= error.is_disk_full()
-                    && !matches!(
-                        error.disposition(),
-                        VerifiedUndoFailureDisposition::NotStarted
-                    );
+                report.awaiting_room |= error.waits_for_room();
                 if matches!(
                     error.disposition(),
                     VerifiedUndoFailureDisposition::Terminal(TransactionState::UndoConflict)
@@ -362,6 +358,14 @@ fn undo_failure_reason(error: &degu_core::staging::VerifiedUndoError) -> String 
                 root_cause(error)
             )
         };
+    }
+    // The log itself filled once the undo was under way. How far it got is what a
+    // failed append cannot say, so this claims neither a restore nor its absence.
+    if error.waits_for_room() {
+        return format!(
+            "ran out of room writing the log, so this undo stopped and has not settled whether it moved. Free some space: the next degu command settles it before doing anything else, and says so if it cannot: {}",
+            root_cause(error)
+        );
     }
     if error.is_destination_occupied() {
         return "the original location already holds something, so the staged copy was left where it is; move what is there aside and undo again, or purge the entry to accept the deletion".to_owned();

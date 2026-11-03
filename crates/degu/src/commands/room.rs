@@ -5,10 +5,9 @@
 
 use crate::lifecycle::{Lifecycle, TrashEntry, WaitingForRoom};
 use crate::presentation::human_bytes;
-use degu_core::ecosystem::DetectCtx;
-use degu_core::finding::Finding;
+use degu_core::ecosystem::{CleanupHint, DetectCtx};
+use degu_core::finding::{Finding, Recovery};
 use degu_core::room::{ran_out_of_room, says_out_of_room};
-use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -77,11 +76,11 @@ impl std::error::Error for Advised {
     }
 }
 
-/// A tool's own cleanup command and how much that tool holds here.
+/// A tool's own cleanup command and how much of what it reaches is here.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Native {
     tool: String,
-    command: &'static str,
+    hint: CleanupHint,
     bytes: u64,
 }
 
@@ -160,39 +159,41 @@ fn total_of(entries: &[TrashEntry]) -> Option<TrashTotal> {
 impl TrashTotal {
     fn amount(self) -> String {
         let bytes = human_bytes(self.bytes);
-        // Purging a hardlink-shared file frees nothing while another name holds
-        // it, so that total is a ceiling however it was measured.
-        let size = if self.shared {
-            format!("up to {bytes}")
-        } else if self.lower_bound {
-            format!("at least {bytes}")
-        } else {
-            bytes
-        };
         let noun = if self.entries == 1 {
             "entry"
         } else {
             "entries"
         };
-        format!("{size} across {} {noun}", self.entries)
+        let across = format!("across {} {noun}", self.entries);
+        // Purging a hardlink-shared file frees nothing while another name holds it,
+        // so a complete measure is a ceiling. A truncated one without shared bytes
+        // is a floor. With both it is neither: what went unmeasured can outweigh
+        // what is shared.
+        match (self.shared, self.lower_bound) {
+            (true, true) => format!("an unknown amount {across} ({bytes} measured)"),
+            (true, false) => format!("up to {bytes} {across}"),
+            (false, true) => format!("at least {bytes} {across}"),
+            (false, false) => format!("{bytes} {across}"),
+        }
     }
 }
 
 /// The findings' tools that have a cleanup command of their own, largest first.
 pub(crate) fn native_commands<'a>(findings: impl Iterator<Item = &'a Finding>) -> Vec<Native> {
-    let mut held = BTreeMap::<String, u64>::new();
-    for finding in findings {
-        let bytes = held.entry(finding.ecosystem().to_owned()).or_default();
-        *bytes = bytes.saturating_add(finding.bytes_allocated());
-    }
+    let findings = findings.collect::<Vec<_>>();
     let mut natives = degu_adapters::all()
         .iter()
         .filter_map(|adapter| {
-            let bytes = *held.get(adapter.id())?;
-            let command = adapter.ecosystem().native_cleanup_command()?;
+            let hint = adapter.ecosystem().cleanup_hint()?;
+            let bytes = findings
+                .iter()
+                .filter(|finding| finding.ecosystem() == adapter.id() && reaches(hint, finding))
+                .fold(0, |total: u64, finding| {
+                    total.saturating_add(finding.bytes_allocated())
+                });
             (bytes > 0).then(|| Native {
                 tool: adapter.id().to_owned(),
-                command,
+                hint,
                 bytes,
             })
         })
@@ -207,12 +208,22 @@ pub(crate) fn native_commands<'a>(findings: impl Iterator<Item = &'a Finding>) -
     natives
 }
 
+/// Not an environment or anything else that cannot be regenerated, and not a
+/// directory other accounts can write to: a tool's own command removes what is there
+/// for everyone using it, and degu has declined to judge that.
+fn reaches(hint: CleanupHint, finding: &Finding) -> bool {
+    finding.kind() == hint.covers
+        && !matches!(finding.recovery(), Recovery::UserAsset)
+        && !finding.has_authority_constraint()
+}
+
 fn native_line(native: &Native) -> String {
     format!(
-        "`{}` is {}'s own way to shrink its {}. It runs without degu and has no undo.",
-        native.command,
+        "`{}` is {}'s own way to shrink its {}: {}. It runs without degu and has no undo.",
+        native.hint.command,
         native.tool,
-        human_bytes(native.bytes)
+        human_bytes(native.bytes),
+        native.hint.effect
     )
 }
 
@@ -233,8 +244,8 @@ fn waiting_lines(natives: &[Native]) -> Vec<String> {
     ];
     lines.extend(natives.iter().map(native_line));
     lines.push(
-        "So free some space by hand first; the next clean, undo or trash purge finishes the \
-         check. `degu scan` and `degu quota` work with no room."
+        "So free some space by hand first; the next clean, undo or trash purge tries to \
+         finish it, and says so if it cannot. `degu scan` and `degu quota` work with no room."
             .to_owned(),
     );
     lines
@@ -427,6 +438,9 @@ pub(crate) fn staged_hint(ctx: &DetectCtx, paths: &[PathBuf]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use degu_core::finding::{
+        FindingCandidate, FindingKind, FindingSource, Ownership, RegenCost, finalize_findings,
+    };
 
     const MIB: u64 = 1024 * 1024;
 
@@ -442,7 +456,11 @@ mod tests {
     fn pip() -> Native {
         Native {
             tool: "pip".to_owned(),
-            command: "pip cache purge",
+            hint: CleanupHint {
+                command: "pip cache purge",
+                covers: FindingKind::PackageCache,
+                effect: "the next install downloads it again",
+            },
             bytes: MIB,
         }
     }
@@ -528,18 +546,27 @@ mod tests {
     }
 
     #[test]
-    fn shared_trash_is_ceiling() {
-        let total = TrashTotal {
+    fn trash_amount_is_honest() {
+        let shared = TrashTotal {
             shared: true,
-            lower_bound: true,
             ..trash()
         };
-        assert_eq!(total.amount(), "up to 4.0 MiB across 2 entries");
+        assert_eq!(shared.amount(), "up to 4.0 MiB across 2 entries");
         let measured = TrashTotal {
             lower_bound: true,
             ..trash()
         };
         assert_eq!(measured.amount(), "at least 4.0 MiB across 2 entries");
+        // Shared bytes make it no floor and the unmeasured part makes it no ceiling.
+        let both = TrashTotal {
+            shared: true,
+            lower_bound: true,
+            ..trash()
+        };
+        assert_eq!(
+            both.amount(),
+            "an unknown amount across 2 entries (4.0 MiB measured)"
+        );
         let one = TrashTotal {
             entries: 1,
             ..trash()
@@ -669,15 +696,27 @@ mod tests {
         assert!(total.shared && total.lower_bound);
     }
 
-    fn finding(ecosystem: &str, bytes: u64) -> Finding {
-        use degu_core::finding::{
-            FindingCandidate, FindingKind, FindingSource, Ownership, Recovery, RegenCost,
-            finalize_findings,
-        };
+    struct Facts {
+        kind: FindingKind,
+        recovery: Recovery,
+        shared_writable_dirs: u64,
+    }
+
+    fn cache_facts(kind: FindingKind) -> Facts {
+        Facts {
+            kind,
+            recovery: Recovery::Regenerable {
+                cost: RegenCost::Costly,
+            },
+            shared_writable_dirs: 0,
+        }
+    }
+
+    fn found(ecosystem: &str, bytes: u64, facts: Facts) -> Finding {
         let candidate = FindingCandidate {
             ecosystem: ecosystem.to_owned(),
             path: PathBuf::from(format!("/cache/{ecosystem}")),
-            kind: FindingKind::PackageCache,
+            kind: facts.kind,
             bytes_apparent: bytes,
             bytes_allocated: bytes,
             age_days: Some(1),
@@ -686,13 +725,11 @@ mod tests {
             skipped: 0,
             truncated: false,
             unvisited_dirs: 0,
-            shared_writable_dirs: 0,
+            shared_writable_dirs: facts.shared_writable_dirs,
             parent_grants_foreign_mutation: false,
             protected_boundaries: 0,
             protected_credential_boundaries: 0,
-            recovery: Recovery::Regenerable {
-                cost: RegenCost::Costly,
-            },
+            recovery: facts.recovery,
             ownership: Ownership::Standalone,
             hazard: None,
             rationale: "room advice fixture".to_owned(),
@@ -700,6 +737,17 @@ mod tests {
         finalize_findings(vec![candidate], FindingSource::WellKnownRoot)
             .pop()
             .expect("one finding")
+    }
+
+    fn finding(ecosystem: &str, bytes: u64) -> Finding {
+        found(ecosystem, bytes, cache_facts(FindingKind::PackageCache))
+    }
+
+    fn named(findings: &[Finding]) -> Vec<(&'static str, u64)> {
+        native_commands(findings.iter())
+            .iter()
+            .map(|native| (native.hint.command, native.bytes))
+            .collect()
     }
 
     // Only what the adapter really knows: cargo has no entry, so it gets no line
@@ -715,21 +763,88 @@ mod tests {
             finding("npm", 16 * MIB),
             finding("ccache", 0),
         ];
-        let natives = native_commands(findings.iter());
-        let named = natives
-            .iter()
-            .map(|native| (native.command, native.bytes))
-            .collect::<Vec<_>>();
         assert_eq!(
-            named,
+            named(&findings),
             [
                 ("npm cache clean --force", 16 * MIB),
                 ("uv cache prune", 8 * MIB),
-                ("conda clean --all", 4 * MIB),
+                ("conda clean --tarballs --index-cache", 4 * MIB),
             ]
         );
-        let summed = native_commands(findings[1..3].iter());
-        assert_eq!(summed[0].bytes, 3 * MIB);
+        assert_eq!(named(&findings[1..3])[0].1, 3 * MIB);
+    }
+
+    // An environment is not something `conda clean` can shrink. Counting one would
+    // name the command for an account with no cache at all, and would push out a
+    // tool that really could help.
+    #[test]
+    fn natives_skip_environments() {
+        let environment = || {
+            found(
+                "conda",
+                900 * MIB,
+                Facts {
+                    recovery: Recovery::UserAsset,
+                    ..cache_facts(FindingKind::Environment)
+                },
+            )
+        };
+        assert_eq!(named(&[environment()]), []);
+        assert_eq!(
+            named(&[environment(), finding("conda", 2 * MIB)]),
+            [("conda clean --tarballs --index-cache", 2 * MIB)]
+        );
+        let crowded = [
+            environment(),
+            finding("conda", MIB),
+            finding("pip", 2 * MIB),
+            finding("uv", 3 * MIB),
+            finding("npm", 4 * MIB),
+        ];
+        assert_eq!(
+            named(&crowded),
+            [
+                ("npm cache clean --force", 4 * MIB),
+                ("uv cache prune", 3 * MIB),
+                ("pip cache purge", 2 * MIB),
+            ]
+        );
+    }
+
+    // The same kind can still be out of reach: anything regenerable by nothing, and
+    // a cache other accounts write to, which a tool's own command would empty for
+    // all of them.
+    #[test]
+    fn natives_skip_unreachable() {
+        let of = |facts| found("ccache", 8 * MIB, facts);
+        let asset = of(Facts {
+            recovery: Recovery::UserAsset,
+            ..cache_facts(FindingKind::BuildArtifact)
+        });
+        assert_eq!(named(&[asset]), []);
+        let shared = of(Facts {
+            shared_writable_dirs: 1,
+            ..cache_facts(FindingKind::BuildArtifact)
+        });
+        assert!(shared.has_authority_constraint());
+        assert_eq!(named(&[shared]), []);
+        let wrong_kind = of(cache_facts(FindingKind::PackageCache));
+        assert_eq!(named(&[wrong_kind]), []);
+        let own = of(cache_facts(FindingKind::BuildArtifact));
+        assert!(!own.has_authority_constraint());
+        assert_eq!(named(&[own]), [("ccache --clear", 8 * MIB)]);
+    }
+
+    // The line has to carry what running it costs, not only that it has no undo.
+    #[test]
+    fn native_line_states_cost() {
+        let line = native_line(&pip());
+        assert!(line.contains("`pip cache purge`"), "{line}");
+        assert!(
+            line.contains("the next install downloads it again"),
+            "{line}"
+        );
+        assert!(line.contains("has no undo"), "{line}");
     }
 
     #[test]

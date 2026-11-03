@@ -1,17 +1,16 @@
-//! Whether checking a tree in memory is safe to attempt right now.
+//! How much memory a check holding the whole tree in memory may use right now.
 //!
-//! The check needs memory in proportion to the tree. An allocator counting
-//! requested bytes measured a peak of 0.9 to 1.3 KiB per entry across trees of
-//! 10,000 to 100,000 entries, short and long paths and all-directory trees alike,
-//! so `HeldTreeLimits`' 100,000 entries came to 84 to 122 MiB. Asking for more
-//! than the process may have does not reliably return an error: a cgroup limit
-//! can end in the kernel killing this process or a job beside it. So the room is
-//! looked up first, and refusing leaves the purge to wait for disk room instead.
+//! Asking for more than the process may have does not reliably return an error: a
+//! cgroup limit can end in the kernel killing this process or a job beside it. So
+//! the room is looked up first, entries the durable manifest already counts are
+//! held against it before anything starts, and what is left bounds the walk itself,
+//! which counts the paths and link targets it actually finds. A tree that turns out
+//! not to fit ends in the same refusal, with nothing recorded.
 
-/// Above the worst measured 1.3 KiB, for allocator overhead the count leaves out.
-const BYTES_PER_ENTRY: u64 = 1536;
-/// What the walk needs regardless of the tree's size.
-const BASE_BYTES: u64 = 8 * 1024 * 1024;
+use crate::backend::held::{HeldTreeLimits, RESIDENT_ENTRY_BYTES};
+
+/// What the check needs regardless of the tree's size.
+pub(crate) const BASE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[cfg(test)]
 std::thread_local! {
@@ -20,22 +19,25 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// A host that reports nothing has told us of no limit, and the check's own
-/// cost is bounded by `HeldTreeLimits`, so that answer lets it run.
-pub(super) fn resident_check_fits(entries: u64) -> bool {
+/// The limits for checking a tree the manifest says has `entries`, or `None` when
+/// those alone will not fit. A host that reports nothing has told us of no limit,
+/// which is no proof of room, so only `HeldTreeLimits`' own bounds apply then.
+pub(super) fn resident_limits(entries: u64) -> Option<HeldTreeLimits> {
     #[cfg(test)]
     let reported = MEMORY_HEADROOM
         .with(std::cell::Cell::get)
         .or_else(headroom_bytes);
     #[cfg(not(test))]
     let reported = headroom_bytes();
-    reported.is_none_or(|headroom| needed_bytes(entries) <= headroom)
-}
-
-fn needed_bytes(entries: u64) -> u64 {
-    entries
-        .saturating_mul(BYTES_PER_ENTRY)
-        .saturating_add(BASE_BYTES)
+    let defaults = HeldTreeLimits::default();
+    let Some(headroom) = reported else {
+        return Some(defaults);
+    };
+    let room = headroom.checked_sub(BASE_BYTES)?;
+    (entries.saturating_mul(RESIDENT_ENTRY_BYTES) <= room).then_some(HeldTreeLimits {
+        max_resident_bytes: Some(room),
+        ..defaults
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -69,8 +71,9 @@ fn meminfo_available(meminfo: &str) -> Option<u64> {
 }
 
 /// The tightest limit on this process's cgroup or any cgroup above it, in the
-/// unified or the legacy hierarchy, counting page cache as room because the kernel
-/// reclaims it before it kills anything.
+/// unified or the legacy hierarchy. Only inactive file pages count as room. The
+/// `file` and `total_cache` totals include tmpfs and shared memory, which without
+/// swap cannot be dropped at all, and active or dirty pages are not a promise either.
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_headroom(
     membership: &str,
@@ -84,14 +87,14 @@ fn cgroup_headroom(
         else {
             continue;
         };
-        let (root, limit, usage, cache) = if controllers.is_empty() {
-            ("", "memory.max", "memory.current", "file")
+        let (root, limit, usage, reclaimable) = if controllers.is_empty() {
+            ("", "memory.max", "memory.current", "inactive_file")
         } else if controllers.split(',').any(|name| name == "memory") {
             (
                 "memory",
                 "memory.limit_in_bytes",
                 "memory.usage_in_bytes",
-                "total_cache",
+                "total_inactive_file",
             )
         } else {
             continue;
@@ -101,10 +104,10 @@ fn cgroup_headroom(
             let room = (|| {
                 let limit = read(&directory.join(limit))?.trim().parse::<u64>().ok()?;
                 let usage = read(&directory.join(usage))?.trim().parse::<u64>().ok()?;
-                let cache = read(&directory.join("memory.stat"))
-                    .and_then(|stat| stat_field(&stat, cache))
+                let reclaimable = read(&directory.join("memory.stat"))
+                    .and_then(|stat| stat_field(&stat, reclaimable))
                     .unwrap_or(0);
-                Some(limit.saturating_sub(usage.saturating_sub(cache)))
+                Some(limit.saturating_sub(usage.saturating_sub(reclaimable)))
             })();
             if let Some(room) = room {
                 tightest = Some(tightest.map_or(room, |seen: u64| seen.min(room)));
@@ -148,13 +151,22 @@ mod tests {
         move |path| files.get(path).cloned()
     }
 
+    fn room_for(entries: u64) -> u64 {
+        entries * RESIDENT_ENTRY_BYTES + BASE_BYTES
+    }
+
     #[test]
-    fn ceiling_within_budget() {
-        // The worst measurement at the entry ceiling has to clear the estimate.
-        assert!(needed_bytes(100_000) > 122 * 1024 * 1024);
-        MEMORY_HEADROOM.with(|room| room.set(Some(needed_bytes(100_000))));
-        assert!(resident_check_fits(100_000));
-        assert!(!resident_check_fits(100_001));
+    fn limits_follow_headroom() {
+        MEMORY_HEADROOM.with(|room| room.set(Some(room_for(100_000))));
+        let limits = resident_limits(100_000).unwrap();
+        // What the base leaves bounds the walk, not what the manifest's count used.
+        assert_eq!(
+            limits.max_resident_bytes,
+            Some(100_000 * RESIDENT_ENTRY_BYTES)
+        );
+        assert!(resident_limits(100_001).is_none());
+        MEMORY_HEADROOM.with(|room| room.set(Some(BASE_BYTES - 1)));
+        assert!(resident_limits(0).is_none());
         MEMORY_HEADROOM.with(|room| room.set(None));
     }
 
@@ -173,10 +185,13 @@ mod tests {
             ("user/job/memory.current", "900\n"),
             ("user/memory.max", "1000\n"),
             ("user/memory.current", "950\n"),
-            ("user/memory.stat", "anon 500\nfile 200\n"),
+            (
+                "user/memory.stat",
+                "anon 500\nfile 450\ninactive_file 200\n",
+            ),
         ]);
         // The leaf says unlimited, and the parent's limit still binds: 1000
-        // minus the 750 that page cache cannot give back.
+        // minus the 750 its inactive file pages cannot give back.
         assert_eq!(cgroup_headroom("0::/user/job\n", read), Some(250));
     }
 
@@ -185,10 +200,36 @@ mod tests {
         let read = files(&[
             ("memory/slurm/memory.limit_in_bytes", "1000\n"),
             ("memory/slurm/memory.usage_in_bytes", "900\n"),
-            ("memory/slurm/memory.stat", "cache 1\ntotal_cache 300\n"),
+            (
+                "memory/slurm/memory.stat",
+                "cache 1\ntotal_cache 500\ninactive_file 2\ntotal_inactive_file 300\n",
+            ),
         ]);
         let membership = "4:cpu,cpuacct:/other\n3:memory:/slurm\n";
         assert_eq!(cgroup_headroom(membership, read), Some(400));
+    }
+
+    #[test]
+    fn tmpfs_stays_unavailable() {
+        // 240 of 256 used, 220 of it tmpfs with nowhere to go. `file` counts it, and
+        // only what is left on the inactive file list could really be given back.
+        let mib = 1024 * 1024_u64;
+        let stat = format!(
+            "anon {}\nfile {}\nshmem {}\ninactive_file {}\nactive_file {}\n",
+            16 * mib,
+            224 * mib,
+            220 * mib,
+            mib,
+            3 * mib
+        );
+        let limit = (256 * mib).to_string();
+        let usage = (240 * mib).to_string();
+        let read = files(&[
+            ("memory.max", limit.as_str()),
+            ("memory.current", usage.as_str()),
+            ("memory.stat", stat.as_str()),
+        ]);
+        assert_eq!(cgroup_headroom("0::/\n", read), Some(17 * mib));
     }
 
     #[test]

@@ -3,11 +3,12 @@
 //! same check must pass once there is room.
 
 use super::*;
+use crate::backend::held::RESIDENT_ENTRY_BYTES;
 use crate::seal::sidecar::{
     SCRATCH_MEMORY, ScratchFault, ScratchStep, TreeSidecarError, arm_fault, at_fault, disarm_fault,
     disarm_sweep_sync, fail_sweep_sync,
 };
-use crate::staging::recovery::{BEFORE_RESIDENT_CHECK, MEMORY_HEADROOM};
+use crate::staging::recovery::{BASE_BYTES, BEFORE_RESIDENT_CHECK, MEMORY_HEADROOM};
 use crate::staging::{ReadyStagingEngine, VerifiedPurgeError, VerifiedUndoError};
 
 const FULL: [i32; 2] = [libc::ENOSPC, libc::EDQUOT];
@@ -1274,39 +1275,210 @@ fn no_room_drift() {
     }
 }
 
+fn truncate_sidecar(store: &Path) {
+    let sidecar = std::fs::read_dir(store)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|name| name == "sidecar"))
+        .unwrap();
+    let length = std::fs::metadata(&sidecar).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&sidecar)
+        .unwrap()
+        .set_len(length - 1)
+        .unwrap();
+}
+
 #[test]
 fn no_room_baseline() {
     // The in-memory check proves the tree against the WAL's manifest and never
     // reads the sidecar, so it has to ask whether the baseline survived. A store
-    // that lost it is one the streamed check would have stopped.
+    // that lost it is one the streamed check would have stopped, and it stops
+    // here before walking the tree.
     let Some(fixture) = Fixture::new() else {
         return;
     };
     let mut ready = stage_production(&fixture, ROOT);
     let store = fixture.base.join("wal-store");
+    let turned = std::rc::Rc::new(std::cell::Cell::new(false));
+    let walked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (marks, seen) = (turned.clone(), walked.clone());
+    let _hook = crate::backend::held::install_regular_link_observation_test_hook(move |_| {
+        seen.set(seen.get() || marks.get());
+    });
     BEFORE_RESIDENT_CHECK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
-            let sidecar = std::fs::read_dir(&store)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| path.extension().is_some_and(|name| name == "sidecar"))
-                .unwrap();
-            let length = std::fs::metadata(&sidecar).unwrap().len();
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&sidecar)
-                .unwrap()
-                .set_len(length - 1)
-                .unwrap();
+            turned.set(true);
+            truncate_sidecar(&store);
         }));
     });
     arm_fault(fault(ScratchStep::Create, 0, libc::EDQUOT));
     let error = request_purge(&mut ready, &fixture).unwrap_err();
     assert!(!disarm_fault(), "the streamed check must have failed");
     assert!(BEFORE_RESIDENT_CHECK.with(|hook| hook.borrow().is_none()));
+    assert!(
+        !walked.get(),
+        "a damaged baseline should stop it before the walk"
+    );
     assert!(!error.is_disk_full(), "{error}");
     assert_eq!(ready.state(ROOT), Some(TransactionState::RecoveryRequired));
     assert!(fixture.destination_root.is_dir());
+}
+
+#[test]
+fn baseline_lost_midcheck() {
+    // The walk reads every file and can take minutes. The streamed check asks about
+    // the baseline again on its way out, so a sidecar lost during the walk has to
+    // stop this one before anything is authorized too.
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut ready = stage_production(&fixture, ROOT);
+    let store = fixture.base.join("wal-store");
+    let turned = std::rc::Rc::new(std::cell::Cell::new(false));
+    let damaged = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (marks, done) = (turned.clone(), damaged.clone());
+    let _hook = crate::backend::held::install_regular_link_observation_test_hook(move |_| {
+        if marks.get() && !done.replace(true) {
+            truncate_sidecar(&store);
+        }
+    });
+    BEFORE_RESIDENT_CHECK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || turned.set(true)));
+    });
+    arm_fault(fault(ScratchStep::Create, 0, libc::EDQUOT));
+    let error = request_purge(&mut ready, &fixture).unwrap_err();
+    assert!(!disarm_fault(), "the streamed check must have failed");
+    assert!(damaged.get(), "the in-memory walk must have reached a file");
+    assert!(!error.is_disk_full(), "{error}");
+    assert_eq!(ready.state(ROOT), Some(TransactionState::RecoveryRequired));
+    assert!(fixture.destination_root.join("child/data").is_file());
+}
+
+#[test]
+fn budget_refuses_cleanly() {
+    // Room for the three entries the manifest counts and nothing for their paths.
+    // The walk finds out from what it holds, and stopping says nothing about the
+    // tree: nothing is recorded, and the streamed check passes once there is room.
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut ready = stage_production(&fixture, ROOT);
+    MEMORY_HEADROOM.with(|room| room.set(Some(BASE_BYTES + 3 * RESIDENT_ENTRY_BYTES)));
+    arm_fault(fault(ScratchStep::Create, 0, libc::EDQUOT));
+    let error = request_purge(&mut ready, &fixture).unwrap_err();
+    MEMORY_HEADROOM.with(|room| room.set(None));
+    assert!(!disarm_fault(), "the streamed check must have failed");
+    assert!(error.is_disk_full(), "{error}");
+    assert_eq!(ready.state(ROOT), Some(TransactionState::VerifiedCommitted));
+    assert!(fixture.destination_root.join("child/data").is_file());
+    let authority = ready
+        .request_verified_purge(verified_purge_request(&fixture, ROOT, "undo-group"))
+        .unwrap();
+    ready.execute_verified_purge(authority).unwrap();
+    assert!(!fixture.destination_root.exists());
+}
+
+#[test]
+fn budget_outruns_growth() {
+    // A tree that grew while it waited is held to what fits, not to the count in
+    // its manifest. Running out of room for it is not news about the tree, and the
+    // streamed check still finds the change once it can run.
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut ready = stage_production(&fixture, ROOT);
+    let child = fixture.destination_root.join("child");
+    BEFORE_RESIDENT_CHECK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            for index in 0..64 {
+                std::fs::write(child.join(format!("grew{index}")), b"x").unwrap();
+            }
+        }));
+    });
+    MEMORY_HEADROOM.with(|room| room.set(Some(BASE_BYTES + 32 * RESIDENT_ENTRY_BYTES)));
+    arm_fault(fault(ScratchStep::Create, 0, libc::EDQUOT));
+    let error = request_purge(&mut ready, &fixture).unwrap_err();
+    MEMORY_HEADROOM.with(|room| room.set(None));
+    assert!(!disarm_fault(), "the streamed check must have failed");
+    assert!(BEFORE_RESIDENT_CHECK.with(|hook| hook.borrow().is_none()));
+    assert!(error.is_disk_full(), "{error}");
+    assert_eq!(ready.state(ROOT), Some(TransactionState::VerifiedCommitted));
+    let error = request_purge(&mut ready, &fixture).unwrap_err();
+    assert!(!error.is_disk_full(), "{error}");
+    assert_eq!(ready.state(ROOT), Some(TransactionState::RecoveryRequired));
+    assert!(fixture.destination_root.join("child/data").is_file());
+}
+
+/// Authorizes a purge by either check, changes the root's metadata, and asks for
+/// the deletion. Identity is untouched, so only the full record can notice.
+#[allow(clippy::disallowed_methods)] // emptying its own source tree before staging
+fn purge_changed_root(
+    full: bool,
+    empty: bool,
+    change: fn(&Path),
+) -> Option<(
+    crate::staging::VerifiedPurgeFailureDisposition,
+    Option<TransactionState>,
+)> {
+    let fixture = Fixture::new()?;
+    if empty {
+        std::fs::remove_dir_all(fixture.source_root.join("child")).unwrap();
+    }
+    let mut ready = stage_production(&fixture, ROOT);
+    if full {
+        arm_fault(fault(ScratchStep::Create, 0, libc::EDQUOT));
+    }
+    let authority = ready
+        .request_verified_purge(verified_purge_request(&fixture, ROOT, "undo-group"))
+        .unwrap();
+    if full {
+        assert!(!disarm_fault(), "the streamed check must have failed");
+    }
+    change(&fixture.destination_root);
+    let error = ready.execute_verified_purge(authority).unwrap_err();
+    assert!(fixture.destination_root.is_dir(), "the root must survive");
+    Some((error.disposition(), ready.state(ROOT)))
+}
+
+fn change_root_mode(root: &Path) {
+    set_mode(root, mode(root) ^ 0o050);
+}
+
+fn change_root_group(root: &Path) {
+    let current = std::fs::metadata(root).unwrap().gid();
+    let other = rustix::process::getgroups()
+        .unwrap()
+        .into_iter()
+        .map(rustix::process::Gid::as_raw)
+        .find(|group| *group != current)
+        .unwrap();
+    rustix::fs::chown(root, None, Some(rustix::process::Gid::from_raw(other))).unwrap();
+}
+
+#[test]
+fn root_drift_refused() {
+    // Removing the children changes the root's timestamps and nothing else, so the
+    // record of its owner, group and mode still has to hold at the final rmdir, on
+    // both routes and whether or not the root had anything in it.
+    let has_other_group = rustix::process::getgroups()
+        .unwrap()
+        .into_iter()
+        .any(|group| group != rustix::process::getegid());
+    let mut changes: Vec<fn(&Path)> = vec![change_root_mode];
+    if has_other_group {
+        changes.push(change_root_group);
+    }
+    for change in changes {
+        for empty in [true, false] {
+            let Some(streamed) = purge_changed_root(false, empty, change) else {
+                return;
+            };
+            let in_memory = purge_changed_root(true, empty, change).unwrap();
+            assert_eq!(streamed, in_memory, "empty root: {empty}");
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

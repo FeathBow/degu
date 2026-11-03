@@ -7,13 +7,13 @@
 
 mod memory;
 #[cfg(test)]
-pub(crate) use memory::MEMORY_HEADROOM;
+pub(crate) use memory::{BASE_BYTES, MEMORY_HEADROOM};
 mod stream_v3;
 
 use crate::authority::TransactionState;
 use crate::backend::held::{
-    HeldTreeError, HeldTreeInventory, HeldTreeLimits, HeldTreePurgeError, StreamedV3Inventory,
-    StreamedV3Purger,
+    HeldTreeError, HeldTreeInventory, HeldTreeLimit, HeldTreeLimits, HeldTreePurgeError,
+    ResidentPurge, StreamedV3Inventory, StreamedV3Purger,
 };
 use crate::backend::{
     CertificationError, CertifiedLocalBackend, HeldLocalBackendEvidence,
@@ -115,6 +115,8 @@ const OPEN_DIRECTORY: OFlags = OFlags::RDONLY
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RecoveryRebindError {
+    #[error("the check stopped because the tree would not fit in the memory it has")]
+    ResidentMemory,
     #[error("recovery work and durable transaction metadata disagree")]
     TransactionMismatch,
     #[error("startup recovery candidate belongs to another engine generation")]
@@ -793,6 +795,20 @@ fn collect_rebound_staged_tree(
     Ok(inventory)
 }
 
+fn walk_failure(error: &HeldTreeError) -> RecoveryRebindError {
+    if matches!(
+        error,
+        HeldTreeError::Limit {
+            kind: HeldTreeLimit::ResidentBytes,
+            ..
+        }
+    ) {
+        RecoveryRebindError::ResidentMemory
+    } else {
+        RecoveryRebindError::UndoManifestChanged
+    }
+}
+
 fn require_exact_tree_seal_coverage(
     inventory: &HeldTreeInventory,
     destination_root: &Path,
@@ -997,7 +1013,7 @@ pub(crate) struct VerifiedPurgeAuthorityMaterial {
 }
 
 enum VerifiedPurgeTree {
-    Resident(Box<HeldTreeInventory>),
+    Resident(Box<ResidentPurge>),
     StreamedV3(Box<StreamedV3PurgeMaterial>),
 }
 
@@ -1009,7 +1025,7 @@ struct StreamedV3PurgeMaterial {
 impl VerifiedPurgeTree {
     fn root_strong_identity(&self) -> StrongObjectIdentity {
         match self {
-            Self::Resident(inventory) => inventory.root_strong_identity(),
+            Self::Resident(purge) => purge.root_strong_identity(),
             Self::StreamedV3(material) => material.purger.root_strong_identity(),
         }
     }
@@ -1076,12 +1092,16 @@ impl VerifiedPurgeAuthorityMaterial {
             Ok(())
         };
         let removed = match tree {
-            VerifiedPurgeTree::Resident(inventory) => inventory
-                .purge_postorder(stop_point)
-                .map_err(|error| match error {
-                    HeldTreePurgeError::Tree(error) => RecoveryRebindError::PurgeExecution(error),
-                    HeldTreePurgeError::Journal(error) => RecoveryRebindError::Wal(error),
-                })?,
+            VerifiedPurgeTree::Resident(purge) => {
+                purge
+                    .purge_postorder(stop_point)
+                    .map_err(|error| match error {
+                        HeldTreePurgeError::Tree(error) => {
+                            RecoveryRebindError::PurgeExecution(error)
+                        }
+                        HeldTreePurgeError::Journal(error) => RecoveryRebindError::Wal(error),
+                    })?
+            }
             VerifiedPurgeTree::StreamedV3(material) => {
                 let StreamedV3PurgeMaterial {
                     mut purger,
@@ -1135,7 +1155,7 @@ impl VerifiedPurgeSession<'_> {
                 tree => tree?,
             }
         } else {
-            verifier.resident_purge_tree()?
+            verifier.resident_purge_tree(HeldTreeLimits::default())?
         };
         if verifier.wal.transaction_state(transaction) == Some(TransactionState::VerifiedCommitted)
         {
@@ -1216,12 +1236,17 @@ impl VerifiedUndoRecoverySession<'_> {
         )))
     }
 
-    fn resident_purge_tree(&mut self) -> Result<VerifiedPurgeTree, RecoveryRebindError> {
+    fn resident_purge_tree(
+        &mut self,
+        limits: HeldTreeLimits,
+    ) -> Result<VerifiedPurgeTree, RecoveryRebindError> {
         let verified = self
-            .collect_exact_tree()
+            .collect_tree_within(limits)
             .and_then(|inventory| self.verify_purge_layout().map(|()| inventory));
         let inventory = match verified {
             Ok(inventory) => inventory,
+            // Stopped before it finished looking, so it says nothing about the tree.
+            Err(error @ RecoveryRebindError::ResidentMemory) => return Err(error),
             Err(error) => {
                 self.wal.transition_recovery_required(self.transaction)?;
                 *self.startup_blocked = true;
@@ -1232,7 +1257,9 @@ impl VerifiedUndoRecoverySession<'_> {
             *self.startup_blocked = !self.wal.can_begin_staging_transaction();
             return Err(RecoveryRebindError::PurgeUnsupportedDirectoryXattrs);
         }
-        Ok(VerifiedPurgeTree::Resident(Box::new(inventory)))
+        Ok(VerifiedPurgeTree::Resident(Box::new(
+            inventory.into_resident_purge(),
+        )))
     }
 
     /// The streamed check found no room for its scratch files, and a purge is the
@@ -1240,14 +1267,15 @@ impl VerifiedUndoRecoverySession<'_> {
     /// is checked in memory instead, against the same durable manifest, and still
     /// nothing is deleted unless that check passes in full. Unlike entries from
     /// before sidecars, this one has a published baseline, and a damaged baseline
-    /// has to stop this purge just as it stops the streamed one.
+    /// has to stop this purge just as it stops the streamed one, whether it is
+    /// damaged before the walk or during it.
     fn tree_in_memory(
         &mut self,
         full: RecoveryRebindError,
     ) -> Result<VerifiedPurgeTree, RecoveryRebindError> {
-        if !memory::resident_check_fits(self.undo.expected_manifest.entry_count) {
+        let Some(limits) = memory::resident_limits(self.undo.expected_manifest.entry_count) else {
             return Err(full);
-        }
+        };
         #[cfg(test)]
         BEFORE_RESIDENT_CHECK.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -1255,7 +1283,12 @@ impl VerifiedUndoRecoverySession<'_> {
             }
         });
         self.authenticate_baseline()?;
-        self.resident_purge_tree()
+        let tree = match self.resident_purge_tree(limits) {
+            Err(RecoveryRebindError::ResidentMemory) => return Err(full),
+            tree => tree?,
+        };
+        self.authenticate_baseline()?;
+        Ok(tree)
     }
 
     fn authenticate_baseline(&mut self) -> Result<(), RecoveryRebindError> {
@@ -1552,6 +1585,13 @@ impl VerifiedUndoRecoverySession<'_> {
     }
 
     fn collect_exact_tree(&self) -> Result<HeldTreeInventory, RecoveryRebindError> {
+        self.collect_tree_within(HeldTreeLimits::default())
+    }
+
+    fn collect_tree_within(
+        &self,
+        limits: HeldTreeLimits,
+    ) -> Result<HeldTreeInventory, RecoveryRebindError> {
         self.undo.root.verify_fresh_binding()?;
         let modes_restored = self.wal.transaction_state(self.transaction)
             == Some(TransactionState::UndoModesRestored);
@@ -1575,10 +1615,13 @@ impl VerifiedUndoRecoverySession<'_> {
         }
         let inventory = collect_rebound_staged_tree(
             &self.undo.root,
-            HeldTreeLimits::default(),
+            limits,
             self.undo.expected_manifest.schema_version,
         )
-        .map_err(|_| RecoveryRebindError::UndoManifestChanged)?;
+        .map_err(|failure| match failure {
+            StagedVerificationFailure::HeldTree(error) => walk_failure(&error),
+            _ => RecoveryRebindError::UndoManifestChanged,
+        })?;
         let source_root = self
             .undo
             .metadata
@@ -1636,7 +1679,7 @@ impl VerifiedUndoRecoverySession<'_> {
         }
         inventory
             .rewalk_structure()
-            .map_err(|_| RecoveryRebindError::UndoManifestChanged)?;
+            .map_err(|error| walk_failure(&error))?;
         let normalized = inventory
             .fingerprint_with_directory_modes(&expected_modes)
             .map_err(|_| RecoveryRebindError::UndoManifestChanged)?;

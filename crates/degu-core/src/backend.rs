@@ -600,7 +600,11 @@ fn map_tree_assessment_failure(e: held::HeldTreeError) -> HeldTreeAssessmentFail
                 L::Depth => HeldTreeAssessmentFailureKind::DepthLimitExceeded,
                 L::PathBytes => HeldTreeAssessmentFailureKind::PathBytesLimitExceeded,
                 L::ManifestBytes => HeldTreeAssessmentFailureKind::ManifestBytesLimitExceeded,
-                L::ContentBytes => HeldTreeAssessmentFailureKind::ContentBytesLimitExceeded,
+                // Only a purge's in-memory check sets the resident limit, so an
+                // assessment cannot reach it, and it is the nearest thing if it did.
+                L::ContentBytes | L::ResidentBytes => {
+                    HeldTreeAssessmentFailureKind::ContentBytesLimitExceeded
+                }
             },
             None,
         ),

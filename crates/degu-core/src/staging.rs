@@ -1454,6 +1454,7 @@ impl SealedStagingEngine {
             .map(|transaction| transaction.id)
             .collect::<Vec<_>>();
         let mut wal = recovery.resume()?;
+        wal.reserve_tail();
         // Sidecar temp and scratch-run names can never be WAL-referenced. Replay
         // completion and the matching mutable lease therefore prove they are safe
         // to remove; final sidecars remain untouched until exact reachability is

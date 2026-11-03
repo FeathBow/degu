@@ -186,7 +186,7 @@ fn normalize_collected_record(
     Ok(())
 }
 
-fn authenticate_manifest(
+pub(super) fn authenticate_manifest(
     sidecars: &TreeSidecarStore,
     commitment: TreeSidecarCommitment,
     manifest: DurableTreeManifest,

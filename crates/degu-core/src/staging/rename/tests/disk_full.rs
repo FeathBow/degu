@@ -7,6 +7,7 @@ use crate::seal::sidecar::{
     SCRATCH_MEMORY, ScratchFault, ScratchStep, TreeSidecarError, arm_fault, at_fault, disarm_fault,
     disarm_sweep_sync, fail_sweep_sync,
 };
+use crate::staging::recovery::{BEFORE_RESIDENT_CHECK, MEMORY_HEADROOM};
 use crate::staging::{ReadyStagingEngine, VerifiedPurgeError, VerifiedUndoError};
 
 const FULL: [i32; 2] = [libc::ENOSPC, libc::EDQUOT];
@@ -15,6 +16,22 @@ const ROOT: TransactionId = TransactionId([0xf1; 16]);
 
 fn fault(step: ScratchStep, run: u32, errno: i32) -> ScratchFault {
     ScratchFault { step, run, errno }
+}
+
+/// Leaves a purge no in-memory check to turn to, so a full disk has to refuse it.
+struct NoMemory;
+
+impl NoMemory {
+    fn hold() -> Self {
+        MEMORY_HEADROOM.with(|headroom| headroom.set(Some(0)));
+        Self
+    }
+}
+
+impl Drop for NoMemory {
+    fn drop(&mut self) {
+        MEMORY_HEADROOM.with(|headroom| headroom.set(None));
+    }
 }
 
 fn reopen(fixture: &Fixture) -> ReadyStagingEngine {
@@ -149,6 +166,7 @@ fn purge_pass(budget: Option<usize>, step: ScratchStep, errno: i32) -> u32 {
 
 #[test]
 fn purge_stays_committed() {
+    let _memory = NoMemory::hold();
     // Manifest, hardlink, structure and purge-plan runs of one small tree.
     for errno in FULL {
         for step in WRITES {
@@ -162,6 +180,7 @@ fn purge_stays_committed() {
 
 #[test]
 fn purge_spill_stays() {
+    let _memory = NoMemory::hold();
     // With almost no sort memory every record spills while its producer is still
     // running, which is the only way a large tree's structure walk can fail here.
     for errno in FULL {
@@ -352,7 +371,11 @@ fn parent_stays_writable() {
 
 /// Changes the committed tree the way an outside writer or a damaged store could.
 fn drift(fixture: &Fixture, kind: &str) {
-    let child = fixture.destination_root.join("child");
+    drift_at(&fixture.destination_root, &fixture.base, kind);
+}
+
+fn drift_at(root: &Path, base: &Path, kind: &str) {
+    let child = root.join("child");
     match kind {
         "content" => std::fs::write(child.join("data"), b"evil!! staging").unwrap(),
         "mode" => set_mode(&child, 0o700),
@@ -363,10 +386,10 @@ fn drift(fixture: &Fixture, kind: &str) {
             set_mode(&child, sealed);
         }
         "hardlink" => {
-            std::fs::hard_link(child.join("data"), fixture.base.join("alias")).unwrap();
+            std::fs::hard_link(child.join("data"), base.join("alias")).unwrap();
         }
         "sidecar" => {
-            let store = fixture.base.join("wal-store");
+            let store = base.join("wal-store");
             let sidecar = std::fs::read_dir(&store)
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
@@ -390,6 +413,7 @@ const DRIFTS: [&str; 5] = ["content", "mode", "name", "hardlink", "sidecar"];
 
 #[test]
 fn purge_retry_rejects() {
+    let _memory = NoMemory::hold();
     // A refusal for lack of room earns no trust: what changes while it waits is
     // caught by the retry, and nothing is deleted.
     for kind in DRIFTS {
@@ -477,6 +501,7 @@ fn staged_retry_quarantines() {
 
 #[test]
 fn removal_stays_committed() {
+    let _memory = NoMemory::hold();
     // Removing the scratch when nothing is wrong: the check could not finish
     // tidying up, so the entry stays committed and the leftovers go at the next open.
     for errno in FULL {
@@ -1104,4 +1129,237 @@ fn staged_sync_quarantines() {
             );
         }
     }
+}
+
+/// Stages, makes run `run` of the check fail, and asks for the purge. `None` once
+/// the check never reaches that run.
+fn purge_past_fault(budget: Option<usize>, step: ScratchStep, run: u32, errno: i32) -> Option<u32> {
+    let fixture = Fixture::new()?;
+    let label = format!("{budget:?} {step:?} run {run} errno {errno}");
+    let mut ready = stage_production(&fixture, ROOT);
+    SCRATCH_MEMORY.with(|memory| memory.set(budget));
+    arm_fault(fault(step, run, errno));
+    let authority = ready
+        .request_verified_purge(verified_purge_request(&fixture, ROOT, "undo-group"))
+        .expect(&label);
+    SCRATCH_MEMORY.with(|memory| memory.set(None));
+    if disarm_fault() {
+        return Some(run);
+    }
+    assert_eq!(scratch_left(&fixture), 0, "{label}");
+    ready.execute_verified_purge(authority).expect(&label);
+    assert_eq!(ready.state(ROOT), Some(TransactionState::Purged), "{label}");
+    assert!(!fixture.destination_root.exists(), "{label}");
+    // A later process finds a finished transaction, not one to recover.
+    drop(ready);
+    assert_eq!(reopen(&fixture).state(ROOT), Some(TransactionState::Purged));
+    None
+}
+
+#[test]
+fn no_room_purges() {
+    // Whichever of the check's runs finds no room, the purge finishes in memory.
+    for errno in FULL {
+        for step in WRITES {
+            let mut run = 0;
+            let reached = loop {
+                if Fixture::new().is_none() {
+                    return;
+                }
+                if let Some(past_the_last) = purge_past_fault(None, step, run, errno) {
+                    break past_the_last;
+                }
+                run += 1;
+                assert!(run < 200);
+            };
+            assert_eq!(reached, 4, "{step:?} {errno}");
+        }
+    }
+}
+
+#[test]
+fn spill_still_purges() {
+    // A run failing while its producer is still walking the tree.
+    for run in [0, 1, 5] {
+        if Fixture::new().is_none() {
+            return;
+        }
+        assert_eq!(
+            purge_past_fault(Some(1), ScratchStep::Create, run, libc::EDQUOT),
+            None,
+            "run {run}"
+        );
+    }
+}
+
+#[test]
+fn removal_still_purges() {
+    // The check read everything and could not tidy up. The purge goes ahead in
+    // memory, and what it left behind goes at the next open.
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut ready = stage_production(&fixture, ROOT);
+    arm_fault(fault(ScratchStep::Remove, 0, libc::EDQUOT));
+    let authority = ready
+        .request_verified_purge(verified_purge_request(&fixture, ROOT, "undo-group"))
+        .unwrap();
+    assert!(!disarm_fault(), "the streamed check must have failed");
+    ready.execute_verified_purge(authority).unwrap();
+    assert!(!fixture.destination_root.exists());
+    drop(ready);
+    assert_eq!(reopen(&fixture).state(ROOT), Some(TransactionState::Purged));
+    assert_eq!(scratch_left(&fixture), 0);
+}
+
+#[test]
+fn no_room_links() {
+    // Hard links, a symlink and an xattr-free file, staged and then purged with
+    // no room: what the streamed check accepts, the in-memory one accepts.
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let child = fixture.source_root.join("child");
+    std::fs::hard_link(child.join("data"), child.join("alias")).unwrap();
+    std::os::unix::fs::symlink("data", child.join("link")).unwrap();
+    let mut ready = stage_production(&fixture, ROOT);
+    arm_fault(fault(ScratchStep::Create, 0, libc::ENOSPC));
+    let authority = ready
+        .request_verified_purge(verified_purge_request(&fixture, ROOT, "undo-group"))
+        .unwrap();
+    assert!(!disarm_fault(), "the streamed check must have failed");
+    ready.execute_verified_purge(authority).unwrap();
+    assert_eq!(ready.state(ROOT), Some(TransactionState::Purged));
+    assert!(!fixture.destination_root.exists());
+}
+
+#[test]
+fn no_room_drift() {
+    // Each change to the tree is refused the same way by both checks, and nothing
+    // is deleted. Some would stop the streamed check before it writes anything, so
+    // here each one lands after it has run out of room, for the in-memory check to
+    // find. A full disk must not be a way past either of them.
+    for kind in ["content", "mode", "name", "hardlink"] {
+        let mut outcomes = Vec::new();
+        for full in [false, true] {
+            let Some(fixture) = Fixture::new() else {
+                return;
+            };
+            let mut ready = stage_production(&fixture, ROOT);
+            if full {
+                let (root, base) = (fixture.destination_root.clone(), fixture.base.clone());
+                BEFORE_RESIDENT_CHECK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || drift_at(&root, &base, kind)));
+                });
+                arm_fault(fault(ScratchStep::Create, 0, libc::EDQUOT));
+            } else {
+                drift(&fixture, kind);
+            }
+            let error = request_purge(&mut ready, &fixture).expect_err(kind);
+            assert!(!disarm_fault(), "{kind}");
+            assert!(
+                BEFORE_RESIDENT_CHECK.with(|hook| hook.borrow().is_none()),
+                "{kind}: the in-memory check must have run"
+            );
+            assert!(!error.is_disk_full(), "{kind}: {error}");
+            assert!(fixture.destination_root.is_dir(), "{kind}");
+            outcomes.push((error.disposition(), ready.state(ROOT)));
+        }
+        assert_eq!(outcomes[0], outcomes[1], "{kind}");
+        assert_eq!(
+            outcomes[1].1,
+            Some(TransactionState::RecoveryRequired),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn no_room_baseline() {
+    // The in-memory check proves the tree against the WAL's manifest and never
+    // reads the sidecar, so it has to ask whether the baseline survived. A store
+    // that lost it is one the streamed check would have stopped.
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut ready = stage_production(&fixture, ROOT);
+    let store = fixture.base.join("wal-store");
+    BEFORE_RESIDENT_CHECK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let sidecar = std::fs::read_dir(&store)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|name| name == "sidecar"))
+                .unwrap();
+            let length = std::fs::metadata(&sidecar).unwrap().len();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&sidecar)
+                .unwrap()
+                .set_len(length - 1)
+                .unwrap();
+        }));
+    });
+    arm_fault(fault(ScratchStep::Create, 0, libc::EDQUOT));
+    let error = request_purge(&mut ready, &fixture).unwrap_err();
+    assert!(!disarm_fault(), "the streamed check must have failed");
+    assert!(BEFORE_RESIDENT_CHECK.with(|hook| hook.borrow().is_none()));
+    assert!(!error.is_disk_full(), "{error}");
+    assert_eq!(ready.state(ROOT), Some(TransactionState::RecoveryRequired));
+    assert!(fixture.destination_root.is_dir());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_room_xattr() {
+    // No proof covers a directory's extended attributes, so the in-memory check
+    // retains such a tree just as the streamed one does, and it stays undoable.
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut ready = stage_production(&fixture, ROOT);
+    plant_xattr(&fixture.destination_root.join("child"), b"x");
+    arm_fault(fault(ScratchStep::Create, 0, libc::EDQUOT));
+    let error = request_purge(&mut ready, &fixture).unwrap_err();
+    assert!(!disarm_fault(), "the streamed check must have failed");
+    assert!(error.is_unsupported_directory_xattrs(), "{error}");
+    assert_eq!(
+        error.disposition(),
+        VerifiedPurgeFailureDisposition::NotStarted
+    );
+    assert_eq!(ready.state(ROOT), Some(TransactionState::VerifiedCommitted));
+    assert!(fixture.destination_root.is_dir());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wal_tail_reserved() {
+    // Blocks set aside past EOF, without EOF moving, on open and after a staging.
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let reserved = |label: &str| {
+        use std::os::unix::fs::MetadataExt;
+        let wal = std::fs::metadata(fixture.base.join("wal-store/seal.wal")).unwrap();
+        let allocated = wal.blocks() * 512;
+        assert!(
+            allocated >= wal.len() + crate::seal::wal::WAL_TAIL_RESERVE,
+            "{label}: {allocated} allocated for {} bytes",
+            wal.len()
+        );
+        wal.len()
+    };
+    let opened = fixture.ready_engine();
+    let empty = reserved("opened");
+    drop(opened);
+    let ready = stage_production(&fixture, ROOT);
+    let staged = reserved("staged");
+    assert!(staged > empty);
+    drop(ready);
+    // The blocks past EOF are invisible to replay.
+    assert_eq!(
+        reopen(&fixture).state(ROOT),
+        Some(TransactionState::VerifiedCommitted)
+    );
+    assert_eq!(reserved("reopened"), staged);
 }

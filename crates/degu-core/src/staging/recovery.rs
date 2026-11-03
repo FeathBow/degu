@@ -5,6 +5,9 @@
 //! exact binding against backend, mount, filesystem-id, dev/inode and birth-time,
 //! and rechecks that binding immediately before any held-FD mode restoration.
 
+mod memory;
+#[cfg(test)]
+pub(crate) use memory::MEMORY_HEADROOM;
 mod stream_v3;
 
 use crate::authority::TransactionState;
@@ -38,6 +41,12 @@ use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 type AfterPurgePlanAuthHook = Box<dyn FnOnce(&mut TreePurgePlan)>;
+#[cfg(test)]
+std::thread_local! {
+    /// Runs when a purge turns to the in-memory check.
+    pub(crate) static BEFORE_RESIDENT_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -1121,79 +1130,12 @@ impl VerifiedPurgeSession<'_> {
         };
         let manifest = verifier.undo.expected_manifest;
         let tree = if verifier.streams_v3() {
-            let verified = verifier
-                .collect_exact_streamed_v3()
-                .and_then(|inventory| verifier.verify_purge_layout().map(|()| inventory));
-            let inventory = match verified {
-                Ok(inventory) => inventory,
-                Err(error) if error.is_disk_full() => {
-                    // Nothing about the tree is known yet, and nothing has been
-                    // claimed: the entry stays committed and can be asked again.
-                    *verifier.startup_blocked = !verifier.wal.can_begin_staging_transaction();
-                    return Err(error);
-                }
-                Err(error) => {
-                    verifier.wal.transition_recovery_required(transaction)?;
-                    *verifier.startup_blocked = true;
-                    return Err(error);
-                }
-            };
-            // This admission gate precedes plan sealing, PurgeAuthorized, and
-            // every unlink. Unsupported trees remain committed and undoable.
-            //
-            // A complete internal hard-link group is not one of them. The walk
-            // just above refused any group whose in-tree link count differed
-            // from the inode's, and `reconcile_group_alias_drift` accounts for
-            // the only drift the purge then causes in its own evidence, so each
-            // alias is still compared exactly against the authenticated bytes
-            // immediately before it is unlinked.
-            if verifier.tree_directory_xattrs_block_purge()? {
-                *verifier.startup_blocked = !verifier.wal.can_begin_staging_transaction();
-                return Err(RecoveryRebindError::PurgeUnsupportedDirectoryXattrs);
+            match verifier.streamed_purge_tree() {
+                Err(full) if full.is_disk_full() => verifier.tree_in_memory(full)?,
+                tree => tree?,
             }
-            let commitment = verifier
-                .undo
-                .sidecar_commitment
-                .ok_or(RecoveryRebindError::SidecarManifestChanged)?;
-            let plan = match stream_v3::build_purge_plan(
-                verifier.wal,
-                verifier.sidecars,
-                transaction,
-                commitment,
-                manifest,
-            ) {
-                Ok(plan) => plan,
-                Err(error @ RecoveryRebindError::PurgePlan(_)) => {
-                    *verifier.startup_blocked = !verifier.wal.can_begin_staging_transaction();
-                    return Err(error);
-                }
-                Err(error) => {
-                    verifier.wal.transition_recovery_required(transaction)?;
-                    *verifier.startup_blocked = true;
-                    return Err(error);
-                }
-            };
-            VerifiedPurgeTree::StreamedV3(Box::new(StreamedV3PurgeMaterial {
-                purger: inventory.into_purger(),
-                plan,
-            }))
         } else {
-            let verified = verifier
-                .collect_exact_tree()
-                .and_then(|inventory| verifier.verify_purge_layout().map(|()| inventory));
-            let inventory = match verified {
-                Ok(inventory) => inventory,
-                Err(error) => {
-                    verifier.wal.transition_recovery_required(transaction)?;
-                    *verifier.startup_blocked = true;
-                    return Err(error);
-                }
-            };
-            if verifier.tree_directory_xattrs_block_purge()? {
-                *verifier.startup_blocked = !verifier.wal.can_begin_staging_transaction();
-                return Err(RecoveryRebindError::PurgeUnsupportedDirectoryXattrs);
-            }
-            VerifiedPurgeTree::Resident(Box::new(inventory))
+            verifier.resident_purge_tree()?
         };
         if verifier.wal.transaction_state(transaction) == Some(TransactionState::VerifiedCommitted)
         {
@@ -1211,6 +1153,131 @@ impl VerifiedPurgeSession<'_> {
 }
 
 impl VerifiedUndoRecoverySession<'_> {
+    fn streamed_purge_tree(&mut self) -> Result<VerifiedPurgeTree, RecoveryRebindError> {
+        let transaction = self.transaction;
+        let manifest = self.undo.expected_manifest;
+        let verified = self
+            .collect_exact_streamed_v3()
+            .and_then(|inventory| self.verify_purge_layout().map(|()| inventory));
+        let inventory = match verified {
+            Ok(inventory) => inventory,
+            Err(error) if error.is_disk_full() => {
+                // Nothing about the tree is known yet, and nothing has been
+                // claimed: the entry stays committed and can be asked again.
+                *self.startup_blocked = !self.wal.can_begin_staging_transaction();
+                return Err(error);
+            }
+            Err(error) => {
+                self.wal.transition_recovery_required(transaction)?;
+                *self.startup_blocked = true;
+                return Err(error);
+            }
+        };
+        // This admission gate precedes plan sealing, PurgeAuthorized, and
+        // every unlink. Unsupported trees remain committed and undoable.
+        //
+        // A complete internal hard-link group is not one of them. The walk
+        // just above refused any group whose in-tree link count differed
+        // from the inode's, and `reconcile_group_alias_drift` accounts for
+        // the only drift the purge then causes in its own evidence, so each
+        // alias is still compared exactly against the authenticated bytes
+        // immediately before it is unlinked.
+        if self.tree_directory_xattrs_block_purge()? {
+            *self.startup_blocked = !self.wal.can_begin_staging_transaction();
+            return Err(RecoveryRebindError::PurgeUnsupportedDirectoryXattrs);
+        }
+        let commitment = self
+            .undo
+            .sidecar_commitment
+            .ok_or(RecoveryRebindError::SidecarManifestChanged)?;
+        let plan = match stream_v3::build_purge_plan(
+            self.wal,
+            self.sidecars,
+            transaction,
+            commitment,
+            manifest,
+        ) {
+            Ok(plan) => plan,
+            Err(error @ RecoveryRebindError::PurgePlan(_)) => {
+                *self.startup_blocked = !self.wal.can_begin_staging_transaction();
+                return Err(error);
+            }
+            Err(error) => {
+                self.wal.transition_recovery_required(transaction)?;
+                *self.startup_blocked = true;
+                return Err(error);
+            }
+        };
+        Ok(VerifiedPurgeTree::StreamedV3(Box::new(
+            StreamedV3PurgeMaterial {
+                purger: inventory.into_purger(),
+                plan,
+            },
+        )))
+    }
+
+    fn resident_purge_tree(&mut self) -> Result<VerifiedPurgeTree, RecoveryRebindError> {
+        let verified = self
+            .collect_exact_tree()
+            .and_then(|inventory| self.verify_purge_layout().map(|()| inventory));
+        let inventory = match verified {
+            Ok(inventory) => inventory,
+            Err(error) => {
+                self.wal.transition_recovery_required(self.transaction)?;
+                *self.startup_blocked = true;
+                return Err(error);
+            }
+        };
+        if self.tree_directory_xattrs_block_purge()? {
+            *self.startup_blocked = !self.wal.can_begin_staging_transaction();
+            return Err(RecoveryRebindError::PurgeUnsupportedDirectoryXattrs);
+        }
+        Ok(VerifiedPurgeTree::Resident(Box::new(inventory)))
+    }
+
+    /// The streamed check found no room for its scratch files, and a purge is the
+    /// one thing that gives room back, so it cannot simply wait for some. The tree
+    /// is checked in memory instead, against the same durable manifest, and still
+    /// nothing is deleted unless that check passes in full. Unlike entries from
+    /// before sidecars, this one has a published baseline, and a damaged baseline
+    /// has to stop this purge just as it stops the streamed one.
+    fn tree_in_memory(
+        &mut self,
+        full: RecoveryRebindError,
+    ) -> Result<VerifiedPurgeTree, RecoveryRebindError> {
+        if !memory::resident_check_fits(self.undo.expected_manifest.entry_count) {
+            return Err(full);
+        }
+        #[cfg(test)]
+        BEFORE_RESIDENT_CHECK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        self.authenticate_baseline()?;
+        self.resident_purge_tree()
+    }
+
+    fn authenticate_baseline(&mut self) -> Result<(), RecoveryRebindError> {
+        let baseline = self
+            .undo
+            .sidecar_commitment
+            .ok_or(RecoveryRebindError::SidecarManifestChanged)
+            .and_then(|commitment| {
+                stream_v3::authenticate_manifest(
+                    self.sidecars,
+                    commitment,
+                    self.undo.expected_manifest,
+                )
+            });
+        if let Err(error) = baseline {
+            self.wal.transition_recovery_required(self.transaction)?;
+            *self.startup_blocked = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(crate) fn execute(mut self) -> Result<TransactionState, RecoveryRebindError> {
         let transaction = self.transaction;
         let state = self

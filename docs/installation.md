@@ -11,6 +11,7 @@ degu doctor
 This selector check is read-only. It reports the chosen authority mode and activation state and never creates or repairs state.
 
 - **`ready`** — continue with `degu clean -n`.
+- **`path_based`** — no setup is needed. This account's home is on a filesystem that cannot hold an anchor, so `degu clean` [stages by path](safety.md#staging-by-path). Continue with `degu clean -n`.
 - **`missing`** — run `degu init`. It refuses when this account has already activated a store, because then the authority is lost rather than absent and a new one would strand everything staged in the old store. An administrator may provision the system authority instead.
 - **`split_authority` or `recovery_required`** — stop and investigate the recorded authorities and store; never choose one, reinitialize, or remove records automatically.
 - **`unsafe`, `unsupported`, or `uncertain`** — stop and investigate; do not recreate, chmod, or fall back to another path.

@@ -140,19 +140,23 @@ impl Anchorless {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(assert_cmd::cargo::cargo_bin("degu"))
+        self.command(self.state.path(), args).output().unwrap()
+    }
+
+    fn command(&self, state: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin("degu"));
+        command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.home.path())
-            .env("XDG_STATE_HOME", self.state.path())
+            .env("XDG_STATE_HOME", state)
             .env("XDG_CONFIG_HOME", support::isolated_config_home())
             .env("LOGNAME", support::isolated_config_home())
             .env(NO_ANCHOR, "1")
             .env(CLAIMS, "1")
             .env(FILE_HANDLES, "1")
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        command
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -492,6 +496,41 @@ fn restored_line_proves_nothing() {
     account.stranded(&account.staged(), "not shown by this account's log");
 }
 
+/// Not even when it is the same object, carrying the handle the line names. The log
+/// says this object left the trash, so it says nothing about how it got back.
+#[test]
+fn restored_object_proves_nothing() {
+    let account = Anchorless::new();
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    account.ok(&["undo"]);
+    std::fs::rename(&cache, account.staged()).unwrap();
+
+    account.stranded(&account.staged(), "not shown by this account's log");
+}
+
+/// The same state directory reached by another spelling is the same log and the same
+/// trash. A scratch path that is a symlink on some login nodes reads this way, and
+/// the entry it staged is still shown by the line that spelled it differently.
+#[test]
+fn state_spelling_changes() {
+    let account = Anchorless::new();
+    let cache = make_cache(account.home.path(), "pip");
+    let link = account.home.path().join("state-link");
+    std::os::unix::fs::symlink(account.state.path(), &link).unwrap();
+    let staged = account
+        .command(&link, &["clean", "--only", "pip", "--yes"])
+        .output()
+        .unwrap();
+    assert!(staged.status.success(), "{staged:?}");
+    let text = std::fs::read_to_string(account.ops()).unwrap();
+    assert!(text.contains("state-link"), "{text}");
+
+    account.ok(&["doctor", "--json"]);
+    account.ok(&["undo"]);
+    assert!(cache.join("http-v2/a/body").is_file());
+}
+
 /// A root registered under this state directory counts: its objects are listed and
 /// need the same evidence, and one this log knows nothing of is refused.
 #[test]
@@ -729,6 +768,27 @@ impl Mixed {
         })
     }
 
+    /// As [`Anchorless::apart`]: a source routes to `.degu-trash`, with the anchor and
+    /// the store where they are.
+    fn apart() -> Option<Self> {
+        let shared = Path::new("/var/tmp");
+        if std::fs::metadata(shared).ok()?.uid() == rustix::process::geteuid().as_raw() {
+            return None;
+        }
+        let home = tempfile::tempdir_in(shared).ok()?;
+        let state = tempfile::tempdir_in(shared).ok()?;
+        support::require_sealed_fixture_backend(state.path())?;
+        let anchor = state.path().join("degu-integration-activation-anchor");
+        std::fs::create_dir_all(&anchor).unwrap();
+        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let anchor = std::fs::canonicalize(&anchor).unwrap();
+        Some(Self {
+            home,
+            state,
+            anchor,
+        })
+    }
+
     fn seed(&self, name: &str) -> PathBuf {
         let cache = support::platform_cache_dir(self.home.path(), name);
         std::fs::create_dir_all(&cache).unwrap();
@@ -902,6 +962,26 @@ fn reused_inode_stays_put() {
     );
 }
 
+/// An anchor that exists says what is sealed, so a root this session has not heard of
+/// has nothing to prove to it. The refusal is for an account with no anchor to ask.
+#[test]
+fn anchored_root_needs_nothing() {
+    let Some(account) = Mixed::apart() else {
+        return;
+    };
+    let by_path = account.seed("go-build");
+    let root = std::fs::canonicalize(account.home.path())
+        .unwrap()
+        .join(".degu-trash");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir(root.join("0001-other")).unwrap();
+
+    account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
+    assert!(root.join("0002-go-build").exists());
+    assert!(!by_path.exists());
+}
+
 /// With only the pending line, the same: the comparison a crash leaves to reconcile
 /// must not take the object found for the object staged.
 #[test]
@@ -921,6 +1001,14 @@ fn pending_forged_stays() {
     let refused = account.undo_output(&by_path);
     assert!(!by_path.exists(), "{refused:?}");
     assert!(entry.exists());
+
+    edit_log(&account.ops(), age_records);
+    let pip = account.seed("pip");
+    account.clean(&by_path, &["pip"], &[(&pip, "seal_wal")]);
+    assert!(
+        entry.exists(),
+        "expiry took an unidentified object as staged"
+    );
 }
 
 /// The same aged entry with its own handle does expire, so the test above shows the

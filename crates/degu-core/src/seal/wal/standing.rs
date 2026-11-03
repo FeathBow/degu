@@ -11,8 +11,11 @@ use super::*;
 ///
 /// The two lasting answers are not two names for one thing. `RecoveryRequired`
 /// fails startup recovery, so no session reaches a clean, undo, or purge at all.
-/// `Quarantined` is a safe terminal state: startup passes it and new stagings
-/// begin beside it, and only its own entry can be neither restored nor purged.
+/// `Quarantined` with its seals reversed is a safe terminal state: startup passes
+/// it and new stagings begin beside it, and only its own entry can be neither
+/// restored nor purged. Until they are reversed it is neither of these: a process
+/// that stopped between the two steps left startup recovery work, and if that work
+/// cannot run, no session gets past it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransactionStanding {
@@ -36,8 +39,8 @@ pub struct StandingTransaction {
     pub entry: Option<std::ffi::OsString>,
 }
 
-fn standing_of(state: TransactionState) -> Option<TransactionStanding> {
-    match state {
+fn standing_of(transaction: &ReplayedTransaction) -> Option<TransactionStanding> {
+    match transaction.state {
         TransactionState::VerifiedCommitted
         | TransactionState::Purgeable
         | TransactionState::Purged
@@ -45,6 +48,11 @@ fn standing_of(state: TransactionState) -> Option<TransactionStanding> {
         | TransactionState::UndoConflict
         | TransactionState::RolledBack => None,
         TransactionState::RecoveryRequired => Some(TransactionStanding::BlocksStore),
+        TransactionState::Quarantined
+            if quarantined_transaction_retains_active_permission_seals(transaction) =>
+        {
+            Some(TransactionStanding::Unsettled)
+        }
         TransactionState::Quarantined => Some(TransactionStanding::HoldsEntry),
         TransactionState::Prepared
         | TransactionState::ParentSealIntent
@@ -81,7 +89,7 @@ pub(crate) fn standing_in(bytes: &[u8]) -> Result<Vec<StandingTransaction>, Repl
             Some(StandingTransaction {
                 id: transaction.id,
                 state: transaction.state,
-                standing: standing_of(transaction.state)?,
+                standing: standing_of(transaction)?,
                 entry: transaction
                     .staging
                     .as_ref()

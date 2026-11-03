@@ -106,6 +106,57 @@ fn quarantine_holds_entry() {
     assert!(ready.engine.wal.can_begin_staging_transaction());
 }
 
+// Quarantined is durable before its seals are reversed. A process that stops between
+// the two leaves work startup has to do, so this is not yet "the rest of the store
+// keeps working": if the work cannot run, no session gets past it. The report says
+// settled only once the seals are back.
+#[test]
+fn unreversed_quarantine_unsettled() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let destination = fixture.destination_root.clone();
+    AFTER_RENAME.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            std::fs::write(destination.join("unexpected"), b"mismatch").unwrap();
+        }));
+    });
+    crate::staging::AFTER_FORWARD_QUARANTINE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| std::panic::resume_unwind(Box::new(()))));
+    });
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut ready = fixture.ready_engine();
+        let _ = ready.stage_to_verified_commit(ROOT, fixture.forward_request("root", "staged"));
+    }));
+    assert!(stopped.is_err(), "the session never reached the window");
+
+    let listed = standing(&fixture);
+    assert_eq!(listed[0].state, TransactionState::Quarantined);
+    assert_eq!(listed[0].standing, TransactionStanding::Unsettled);
+
+    // The engine agrees: without its anchors this startup goes nowhere.
+    let (engine, report) = SealedStagingEngine::open(&fixture.store).unwrap();
+    assert!(!report.candidates().is_empty());
+    let refused = engine.recover_startup(report, |_, _| Err(std::io::Error::other("unmounted")));
+    assert!(refused.is_err(), "startup passed work it could not do");
+    assert_eq!(
+        standing(&fixture)[0].standing,
+        TransactionStanding::Unsettled
+    );
+
+    // With them it reverses the seals, and only now is one entry all that is held.
+    let (engine, report) = SealedStagingEngine::open(&fixture.store).unwrap();
+    let ready = engine
+        .recover_startup(report, |_, _| Ok(fixture.raw_anchors()))
+        .unwrap()
+        .0;
+    assert!(ready.engine.wal.can_begin_staging_transaction());
+    assert_eq!(
+        standing(&fixture)[0].standing,
+        TransactionStanding::HoldsEntry
+    );
+}
+
 // Interrupted and still running are one thing to a reader without the lease, so
 // this is reported as neither blocked nor fine.
 #[test]

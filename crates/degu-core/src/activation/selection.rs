@@ -90,6 +90,26 @@ pub struct CurrentEuidAuthorityReadiness {
 }
 
 impl CurrentEuidAuthorityReadiness {
+    /// A readiness answer for a test of what a caller does with one. Readiness has
+    /// no other public constructor, because it speaks for the real account.
+    #[cfg(feature = "integration-test-anchor")]
+    #[doc(hidden)]
+    pub fn for_integration_test(
+        mode: ActivationAuthorityMode,
+        path: PathBuf,
+        backend: CertifiedLocalBackend,
+        activation: StoreActivationKind,
+        store: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            mode,
+            path,
+            backend: ActivationAnchorBackend::certified_local(backend),
+            activation,
+            store,
+        }
+    }
+
     pub fn mode(&self) -> ActivationAuthorityMode {
         self.mode
     }

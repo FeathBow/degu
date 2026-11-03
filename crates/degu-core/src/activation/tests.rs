@@ -1461,6 +1461,194 @@ fn inspection_holds_nothing() {
     drop(look);
 }
 
+/// Replaces the store's WAL the way a compaction does, whenever a descriptor has
+/// just been opened on it, up to `times` replacements. Returns the count made.
+fn replace_wal_on_open(store: &Path, times: u32) -> std::rc::Rc<std::cell::Cell<u32>> {
+    let wal = store.join(crate::seal::store::WAL_FILE_NAME);
+    let made = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = made.clone();
+    crate::seal::store::AFTER_WAL_OPEN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            if counter.get() < times {
+                counter.set(counter.get() + 1);
+                let next = wal.with_extension("next");
+                std::fs::write(&next, std::fs::read(&wal).unwrap()).unwrap();
+                std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o600)).unwrap();
+                std::fs::rename(&next, &wal).unwrap();
+            }
+        }));
+    });
+    made
+}
+
+fn stop_replacing_wal() {
+    crate::seal::store::AFTER_WAL_OPEN.with(|hook| *hook.borrow_mut() = None);
+}
+
+/// A compaction between opening the WAL and checking the descriptor leaves it naming
+/// a file that is gone. To one read that is a replaced store, so a look reads again
+/// and finds the store as it is. A session never meets this: it holds the anchor, so
+/// no compaction can run beside it.
+#[test]
+fn look_outlasts_compaction() {
+    let fixture = Fixture::new();
+    drop(activate_store_for_mutation(&fixture.anchor, &fixture.store).unwrap());
+    let made = replace_wal_on_open(&fixture.store, 1);
+    let look = selection_for_locator_with(&fixture.anchor, INSPECTION_ACCESS);
+    stop_replacing_wal();
+    assert_eq!(made.get(), 1, "the WAL was never replaced under the look");
+    assert_eq!(
+        look.unwrap().selected.state.kind(),
+        StoreActivationKind::Activated
+    );
+}
+
+/// The same replacement read from the bytes, after the store was already found.
+#[test]
+fn transactions_outlast_compaction() {
+    let fixture = Fixture::new();
+    drop(activate_store_for_mutation(&fixture.anchor, &fixture.store).unwrap());
+    let look = selection_for_locator_with(&fixture.anchor, INSPECTION_ACCESS).unwrap();
+    let made = replace_wal_on_open(&fixture.store, 1);
+    let inspection = inspection_from(look).unwrap();
+    stop_replacing_wal();
+    assert_eq!(made.get(), 1, "the WAL was never replaced under the read");
+    assert_eq!(inspection.transactions.unwrap(), Vec::new());
+}
+
+/// If the WAL never holds still there is no observation to report. That must read as
+/// uncertainty and never as a store that is damaged for good.
+#[test]
+fn unsteady_wal_stays_uncertain() {
+    let fixture = Fixture::new();
+    drop(activate_store_for_mutation(&fixture.anchor, &fixture.store).unwrap());
+    let made = replace_wal_on_open(&fixture.store, u32::MAX);
+    let look = selection_for_locator_with(&fixture.anchor, INSPECTION_ACCESS);
+    stop_replacing_wal();
+    assert_eq!(made.get(), LOOK_ATTEMPTS);
+    assert!(
+        matches!(
+            look,
+            Err(StoreActivationError::Store(StoreError::Io { .. }))
+        ),
+        "{:?}",
+        look.err()
+    );
+}
+
+/// Damage that holds still is damage: the retries do not talk a look out of it.
+#[test]
+fn steady_damage_stays_corrupt() {
+    let fixture = Fixture::new();
+    drop(activate_store_for_mutation(&fixture.anchor, &fixture.store).unwrap());
+    let wal = fixture.store.join(crate::seal::store::WAL_FILE_NAME);
+    std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let look = selection_for_locator_with(&fixture.anchor, INSPECTION_ACCESS).unwrap();
+    assert_eq!(
+        look.selected.state.kind(),
+        StoreActivationKind::CorruptOrReplaced
+    );
+}
+
+/// A provisioned self-managed anchor as the real locator finds it, with the
+/// provisioning lock beside it. Test locators skip that lock altogether.
+fn provisioned_anchor(kind: AnchorKind) -> (tempfile::TempDir, ActivationAnchorLocator, PathBuf) {
+    let temp = crate::secure_test_tempdir().unwrap();
+    let product = temp.path().canonicalize().unwrap().join("degu");
+    let store_parent = product.join("store-activation");
+    let anchor = store_parent.join(rustix::process::geteuid().as_raw().to_string());
+    let lock = product.join(crate::provision::PROVISIONING_LOCK_NAME);
+    for path in [&product, &store_parent, &anchor, &lock] {
+        std::fs::create_dir(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let locator = ActivationAnchorLocator { path: anchor, kind };
+    (temp, locator, lock)
+}
+
+fn anchor_refusal(
+    locator: &ActivationAnchorLocator,
+    access: AnchorAccess,
+) -> Option<std::mem::Discriminant<StoreActivationError>> {
+    open_activation_anchor_with(locator, access)
+        .err()
+        .map(|error| std::mem::discriminant(&error))
+}
+
+/// Whatever a session refuses about the provisioning lock, a look refuses the same
+/// way. Otherwise doctor says ready over a store every clean is turned away from.
+#[test]
+#[allow(clippy::disallowed_methods)] // simulates a lock replaced by a regular file
+fn look_authenticates_provisioning_lock() {
+    let (_temp, locator, _lock) = provisioned_anchor(AnchorKind::SelfManaged);
+    assert_eq!(anchor_refusal(&locator, INSPECTION_ACCESS), None);
+    assert_eq!(anchor_refusal(&locator, AnchorAccess::Exclusive), None);
+
+    type Spoiler = (&'static str, fn(&Path));
+    let spoilers: [Spoiler; 3] = [
+        ("group and world readable", |lock| {
+            std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }),
+        ("a regular file", |lock| {
+            std::fs::remove_dir(lock).unwrap();
+            std::fs::write(lock, b"").unwrap();
+        }),
+        ("a symlink", |lock| {
+            let real = lock.with_extension("real");
+            std::fs::rename(lock, &real).unwrap();
+            std::os::unix::fs::symlink(&real, lock).unwrap();
+        }),
+    ];
+    for (name, spoil) in spoilers {
+        let (_temp, locator, lock) = provisioned_anchor(AnchorKind::SelfManaged);
+        spoil(&lock);
+        let session = anchor_refusal(&locator, AnchorAccess::Exclusive);
+        assert!(
+            session.is_some(),
+            "a session accepted a lock that is {name}"
+        );
+        assert_eq!(
+            anchor_refusal(&locator, INSPECTION_ACCESS),
+            session,
+            "a look and a session disagree about a lock that is {name}"
+        );
+    }
+}
+
+/// The system flavor wants root's lock, which an ordinary owner's is not. Its anchor
+/// wants root too, so the refusal has to be the lock's to prove the lock was asked.
+#[test]
+fn look_checks_lock_owner() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let (_temp, locator, _lock) = provisioned_anchor(AnchorKind::System);
+    for access in [AnchorAccess::Exclusive, INSPECTION_ACCESS] {
+        let error = open_activation_anchor_with(&locator, access)
+            .err()
+            .expect("an ordinary owner's lock is refused");
+        assert!(
+            error.to_string().contains("provisioning lock"),
+            "{access:?}: {error}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn look_checks_lock_acl() {
+    let (_temp, locator, lock) = provisioned_anchor(AnchorKind::SelfManaged);
+    let status = std::process::Command::new("chmod")
+        .args(["+a", "everyone allow readattr"])
+        .arg(&lock)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let session = anchor_refusal(&locator, AnchorAccess::Exclusive);
+    assert!(session.is_some());
+    assert_eq!(anchor_refusal(&locator, INSPECTION_ACCESS), session);
+}
+
 /// A store whose WAL cannot be read is not an empty one. The authority's answer
 /// still stands beside the failure, and the failure reaches the report.
 #[test]

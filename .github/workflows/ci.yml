@@ -161,6 +161,27 @@ jobs:
             sudo umount "${DEGU_QUOTA_TEST_PATH}"
           fi
 
+  # Doctor ignores every test seam for its authority, so only a real account can put
+  # an activated store in front of it, and this test takes that account over.
+  doctor-account:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      # rolling-ref: v1
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Build the account test
+        run: |
+          binary=$(cargo test --locked -p degu --test doctor_account --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "doctor_account") | .executable')
+          echo "DEGU_ACCOUNT_TEST=${binary}" >> "${GITHUB_ENV}"
+      - name: Test doctor in a throwaway account
+        run: sudo crates/degu/tests/doctor_account.sh "${DEGU_ACCOUNT_TEST}" target/debug/degu
+
   # Static musl binaries are the core deliverable: no-root HPC login nodes on aging glibc.
   musl:
     runs-on: ubuntu-latest

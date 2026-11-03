@@ -595,6 +595,61 @@ fn probe_desired_store_support_with(
 fn discover_with_authority(
     authority: &AuthorityRoot,
 ) -> Result<StoreActivationState, StoreActivationError> {
+    match authority.access {
+        AnchorAccess::Exclusive => discover_once(authority),
+        AnchorAccess::ReadOnly => discover_settled(authority),
+    }
+}
+
+/// How many times a look reads the store before its answer stands.
+const LOOK_ATTEMPTS: u32 = 3;
+
+/// A look holds no lock, so a session running alongside can compact between any
+/// two of its checks. The descriptor it just opened then names a replaced WAL,
+/// which reads exactly like a store someone tampered with. So it believes that
+/// answer only from an attempt during which the WAL's directory entry held still.
+/// If none did, it observed nothing about the store, and that is uncertainty
+/// rather than evidence of damage.
+fn discover_settled(
+    authority: &AuthorityRoot,
+) -> Result<StoreActivationState, StoreActivationError> {
+    let mut attempts = 1;
+    loop {
+        let before = recorded_wal_entry(authority);
+        let state = discover_once(authority)?;
+        if !matches!(state, StoreActivationState::CorruptOrReplaced) {
+            return Ok(state);
+        }
+        if attempts == LOOK_ATTEMPTS {
+            return if before == recorded_wal_entry(authority) {
+                Ok(state)
+            } else {
+                Err(StoreActivationError::Store(StoreError::Io {
+                    path: authority.path.clone(),
+                    source: io::Error::other("the seal WAL was replaced during every read"),
+                }))
+            };
+        }
+        attempts += 1;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The directory entry of the WAL this authority records, if it can be named.
+fn recorded_wal_entry(authority: &AuthorityRoot) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let prepare = match read_optional_active(authority) {
+        Ok(Some(active)) => active.prepare,
+        _ => read_optional_prepare(authority).ok()??,
+    };
+    let wal = prepare
+        .store_locator
+        .join(crate::seal::store::WAL_FILE_NAME);
+    let metadata = std::fs::symlink_metadata(wal).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+fn discover_once(authority: &AuthorityRoot) -> Result<StoreActivationState, StoreActivationError> {
     match read_optional_active(authority) {
         Ok(Some(active)) => match read_optional_prepare(authority) {
             Ok(Some(prepare)) if prepare == active.prepare => validate_activated(authority, active),
@@ -790,30 +845,25 @@ fn validate_activated(
     }))
 }
 
-/// Whether a committed provisioning left its lock beside the anchor, asked
-/// without taking it.
-fn provisioning_lock_exists(
-    locator: &ActivationAnchorLocator,
-) -> Result<bool, StoreActivationError> {
-    let product_root = locator
-        .path
-        .parent()
-        .and_then(Path::parent)
-        .ok_or(StoreActivationError::InvalidLocator)?;
-    let lock_path = product_root.join(crate::provision::PROVISIONING_LOCK_NAME);
-    match std::fs::symlink_metadata(&lock_path) {
-        Ok(metadata) => Ok(metadata.is_dir()),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(StoreActivationError::Io {
-            path: lock_path,
-            source,
-        }),
-    }
-}
-
 fn lock_activation_provisioning(
     locator: &ActivationAnchorLocator,
 ) -> Result<Option<ExclusiveFileLock>, StoreActivationError> {
+    let Some((directory, lock_path)) = authenticate_provisioning_lock(locator)? else {
+        return Ok(None);
+    };
+    let lock = try_lock_directory(&directory).map_err(|source| StoreActivationError::Io {
+        path: lock_path,
+        source,
+    })?;
+    Ok(Some(lock))
+}
+
+/// The provisioning lock's directory, once it has passed everything a session asks
+/// of it, or `None` when there is no lock. A look asks this and takes nothing, so it
+/// refuses exactly what a clean would refuse instead of reporting ready over it.
+fn authenticate_provisioning_lock(
+    locator: &ActivationAnchorLocator,
+) -> Result<Option<(OwnedFd, PathBuf)>, StoreActivationError> {
     #[cfg(test)]
     if locator.kind == AnchorKind::Test {
         return Ok(None);
@@ -893,11 +943,7 @@ fn lock_activation_provisioning(
             "activation provisioning lock is not its exact parent entry",
         ));
     }
-    let lock = try_lock_directory(&directory).map_err(|source| StoreActivationError::Io {
-        path: lock_path,
-        source,
-    })?;
-    Ok(Some(lock))
+    Ok(Some((directory, lock_path)))
 }
 
 #[cfg(test)]
@@ -915,14 +961,14 @@ fn open_activation_anchor_with(
     // commit gate. Taking the flavor's separate provisioning lock first makes
     // that interval invisible to runtime selection and activation. A read-only
     // look cannot take it without making a provisioner see it as busy, so it
-    // asks only whether the lock is there, which is what a committed
-    // provisioning leaves behind.
+    // authenticates the lock a committed provisioning leaves behind and holds
+    // nothing.
     let provisioning_lock = match access {
         AnchorAccess::Exclusive => lock_activation_provisioning(locator)?,
         AnchorAccess::ReadOnly => None,
     };
     let provisioned = provisioning_lock.is_some()
-        || (access == AnchorAccess::ReadOnly && provisioning_lock_exists(locator)?);
+        || (access == AnchorAccess::ReadOnly && authenticate_provisioning_lock(locator)?.is_some());
     let authority_path = locator.as_path();
     validate_absolute_locator(authority_path)?;
     if !provisioned

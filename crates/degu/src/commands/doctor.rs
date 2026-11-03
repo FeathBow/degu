@@ -120,8 +120,14 @@ impl TransactionReport {
 }
 
 impl DoctorReport {
-    fn from_inspection(inspection: CurrentEuidInspection) -> Self {
-        Self::from_readiness(inspection.readiness).with_transactions(inspection.transactions)
+    /// The whole answer to what `degu doctor` asked, so that dropping the store's
+    /// transactions on the way to the report is something a test can see.
+    fn of_inspection(inspection: Result<CurrentEuidInspection, StoreActivationError>) -> Self {
+        match inspection {
+            Ok(inspection) => Self::from_readiness(inspection.readiness)
+                .with_transactions(inspection.transactions),
+            Err(error) => Self::failed(&error),
+        }
     }
 
     /// Lets what the store holds overrule a verdict that was only about the
@@ -260,10 +266,7 @@ impl DoctorReport {
 }
 
 pub(crate) fn run(json: bool) -> Result<()> {
-    let report = match inspect_euid_authority() {
-        Ok(inspection) => DoctorReport::from_inspection(inspection),
-        Err(error) => DoctorReport::failed(&error),
-    };
+    let report = DoctorReport::of_inspection(inspect_euid_authority());
     finish_report(&report, print_report(&report, json))
 }
 
@@ -726,6 +729,37 @@ mod tests {
             standing,
             entry: Some("0001-pip".into()),
         }
+    }
+
+    fn inspected(
+        transactions: Result<Vec<StandingTransaction>, WalRoomError>,
+    ) -> Result<CurrentEuidInspection, StoreActivationError> {
+        Ok(CurrentEuidInspection {
+            readiness: CurrentEuidAuthorityReadiness::for_integration_test(
+                ActivationAuthorityMode::SelfManaged,
+                path(),
+                CertifiedLocalBackend::Ext4,
+                StoreActivationKind::Activated,
+                Some(path()),
+            ),
+            transactions,
+        })
+    }
+
+    // The path `run` takes, end to end but for the account: what the inspection found
+    // about the store has to arrive in the report, verdict and list both.
+    #[test]
+    fn inspection_reaches_report() {
+        let report = DoctorReport::of_inspection(inspected(Ok(vec![blocked()])));
+        assert_eq!(report.status, ReadinessStatus::RecoveryRequired);
+        assert_eq!(report.store_transactions.len(), 1);
+        let report = DoctorReport::of_inspection(inspected(Err(WalRoomError::Io(
+            std::io::Error::from_raw_os_error(libc::EIO),
+        ))));
+        assert_eq!(report.status, ReadinessStatus::Uncertain);
+        assert!(report.store_read_error.is_some());
+        let report = DoctorReport::of_inspection(Err(StoreActivationError::NotResumable));
+        assert_eq!(report.status, ReadinessStatus::RecoveryRequired);
     }
 
     fn blocked() -> StandingTransaction {

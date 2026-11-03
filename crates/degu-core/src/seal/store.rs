@@ -69,6 +69,23 @@ std::thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once a WAL descriptor is open and before anything checks it, the window
+    /// in which a session's compaction can replace the file under a lock-free look.
+    pub(crate) static AFTER_WAL_OPEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_wal_open() {
+    AFTER_WAL_OPEN.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
 /// How many times a lease-free read of the WAL is tried before its failure stands.
 const UNLEASED_READ_ATTEMPTS: u32 = 3;
 
@@ -253,6 +270,8 @@ impl SealWalStore {
             }
             Err(error) => return Err(io_error(&wal_path, error.into())),
         };
+        #[cfg(test)]
+        after_wal_open();
         validate_wal(&wal, backend, device, &wal_path)?;
         validate_entry_binding(&directory, &wal, &wal_path)?;
 
@@ -375,6 +394,8 @@ impl SealWalStore {
             }
             Err(error) => return Err(io_error(&wal_path, error.into()).into()),
         };
+        #[cfg(test)]
+        after_wal_open();
         validate_wal(&fd, self.backend, self.device, &wal_path)?;
         validate_entry_binding(&self.directory, &fd, &wal_path)?;
         let mut bytes = Vec::new();

@@ -62,12 +62,20 @@ impl OpRecord {
 
     /// [`Self::identifies`] for a record whose rename may or may not have happened,
     /// which moves the ctime of the object it is about.
+    ///
+    /// A sealed record can tolerate that, because a WAL stands behind it. A record
+    /// moved by path with no handle has nothing else that tells this object from one
+    /// holding its inode number since, so it stays exact. After a real rename that
+    /// fails, and the entry stays ambiguous, which is what keeps expiry off it.
     pub fn pending_identifies(&self, actual: &ObjectIdentity, path: &Path) -> bool {
         let Some(expected) = self.expected_identity else {
             return false;
         };
-        self.handle_matches(&expected, actual, path)
-            .unwrap_or_else(|| expected.same_object(actual))
+        match self.handle_matches(&expected, actual, path) {
+            Some(matches) => matches,
+            None if self.moved_by_path => expected == *actual,
+            None => expected.same_object(actual),
+        }
     }
 
     /// Whether this record vouches for the object at `path` as what it says it is.
@@ -109,9 +117,76 @@ impl ObjectHandle {
     }
 
     /// The handle of an open directory or file.
-    pub fn of_fd<Fd: std::os::fd::AsRawFd>(fd: &Fd) -> Option<Self> {
-        handle_of(fd.as_raw_fd(), c"", EMPTY_PATH_FLAG)
+    pub fn of_fd<Fd: std::os::fd::AsFd>(fd: &Fd) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        handle_of(fd.as_fd().as_raw_fd(), c"", EMPTY_PATH_FLAG)
     }
+
+    /// What tells a directory from a later one at the same path. Its ctime cannot:
+    /// that moves with every child, starting with the one this stages. So a handle
+    /// if the filesystem gives one, and otherwise its inode and birth time. `None`
+    /// means it has neither, and nothing about this directory could be shown later.
+    pub fn directory_generation<Fd: std::os::fd::AsFd>(fd: &Fd) -> Option<Self> {
+        if handles_disabled(DISABLE_GENERATIONS) {
+            return None;
+        }
+        Self::of_fd(fd).or_else(|| birth_token(fd))
+    }
+}
+
+/// Set to [`DISABLE_HANDLES`] or [`DISABLE_GENERATIONS`], a debug build behaves as a
+/// filesystem that gives no handle, or no handle and no birth time, does. Linux has
+/// handles nearly everywhere, and this is how a test reaches the code for where not.
+#[cfg(debug_assertions)]
+const NO_HANDLES_SEAM: &str = "DEGU_INTEGRATION_TEST_NO_FILE_HANDLES";
+const DISABLE_HANDLES: &str = "handles";
+const DISABLE_GENERATIONS: &str = "generations";
+
+#[cfg(debug_assertions)]
+fn handles_disabled(level: &str) -> bool {
+    match std::env::var(NO_HANDLES_SEAM).as_deref() {
+        Ok(DISABLE_GENERATIONS) => true,
+        Ok(DISABLE_HANDLES) => level == DISABLE_HANDLES,
+        _ => false,
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn handles_disabled(_level: &str) -> bool {
+    false
+}
+
+const BIRTH_TOKEN_TYPE: i32 = -2;
+
+fn birth_handle(inode: u64, seconds: i64, nanoseconds: u32) -> ObjectHandle {
+    ObjectHandle {
+        handle_type: BIRTH_TOKEN_TYPE,
+        hex: format!("{inode:016x}{seconds:016x}{nanoseconds:08x}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn birth_token<Fd: std::os::fd::AsFd>(fd: &Fd) -> Option<ObjectHandle> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+    let stat = statx(fd, c"", AtFlags::EMPTY_PATH, StatxFlags::BTIME).ok()?;
+    StatxFlags::from_bits_retain(stat.stx_mask)
+        .contains(StatxFlags::BTIME)
+        .then(|| birth_handle(stat.stx_ino, stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec))
+}
+
+#[cfg(target_vendor = "apple")]
+fn birth_token<Fd: std::os::fd::AsFd>(fd: &Fd) -> Option<ObjectHandle> {
+    let stat = rustix::fs::fstat(fd).ok()?;
+    Some(birth_handle(
+        stat.st_ino,
+        stat.st_birthtime,
+        u32::try_from(stat.st_birthtime_nsec).ok()?,
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn birth_token<Fd: std::os::fd::AsFd>(_fd: &Fd) -> Option<ObjectHandle> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -122,6 +197,9 @@ const EMPTY_PATH_FLAG: i32 = 0;
 #[cfg(target_os = "linux")]
 fn handle_of(dir: i32, path: &std::ffi::CStr, flags: i32) -> Option<ObjectHandle> {
     const MAX_HANDLE_BYTES: usize = 128;
+    if handles_disabled(DISABLE_HANDLES) {
+        return None;
+    }
     #[repr(C)]
     struct FileHandle {
         handle_bytes: u32,
@@ -161,7 +239,9 @@ fn handle_of(dir: i32, path: &std::ffi::CStr, flags: i32) -> Option<ObjectHandle
 #[cfg(not(target_os = "linux"))]
 fn handle_of(dir: i32, path: &std::ffi::CStr, _flags: i32) -> Option<ObjectHandle> {
     #[cfg(all(debug_assertions, target_vendor = "apple"))]
-    if std::env::var_os("DEGU_INTEGRATION_TEST_FILE_HANDLES").is_some() {
+    if std::env::var_os("DEGU_INTEGRATION_TEST_FILE_HANDLES").is_some()
+        && !handles_disabled(DISABLE_HANDLES)
+    {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: `stat` is writable storage and `path` a valid C string.
         let status = unsafe {

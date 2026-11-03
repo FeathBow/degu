@@ -393,11 +393,16 @@ impl MutationSession {
         let blocker = |path: &Path| {
             sealed_legacy_undo_block(path, &sealed_destinations, anchors_authenticated)
         };
+        let anchorless = self
+            ._unsupported_legacy_lease
+            .as_ref()
+            .is_some_and(UnsupportedNeverActivatedLease::holds_no_authority);
         undo::undo_group(
             &self.lifecycle.ctx,
             self.sealed_staging.as_deref_mut(),
             &blocker,
             wanted,
+            anchorless,
         )
     }
 
@@ -466,6 +471,9 @@ impl MutationSession {
             } else {
                 SealedPurgeOutcome::Legacy
             };
+        }
+        if let Err(error) = storage::require_entry_lock(&normalized) {
+            return SealedPurgeOutcome::Blocked(format!("{error:#}"));
         }
         let (source_anchor, destination_anchor) = match mount::open_pair_fds(&anchor) {
             Ok(anchors) => anchors,

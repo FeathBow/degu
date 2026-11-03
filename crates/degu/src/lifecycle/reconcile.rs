@@ -231,16 +231,16 @@ fn reconcile_pending(record: &OpRecord, source: &Path, destination: &Path) -> Pe
 }
 
 /// What a pending record can be compared against on this node. An entry moved by
-/// path with a handle is identified by that handle: when the object found carries
-/// it, its device and ctime are whatever they read now, since another client numbers
-/// devices for itself and a job still writing moves the ctime. When it does not,
-/// nothing can match. A record with no handle is compared as it stands.
+/// path is held to [`OpRecord::pending_identifies`]: when the object found passes, its
+/// device and ctime are whatever they read now, since another client numbers devices
+/// for itself and a job still writing moves the ctime. When it does not, nothing can
+/// match, so the record stays ambiguous however the rest of the layout looks.
 fn comparable_expected(
     record: &OpRecord,
     probes: [(PendingProbe, &Path); 2],
 ) -> Option<ObjectIdentity> {
     let expected = record.expected_identity?;
-    if !record.moved_by_path || record.object_handle.is_none() {
+    if !record.moved_by_path {
         return Some(expected);
     }
     let Some((observed, path)) = probes.into_iter().find_map(|(probe, path)| match probe {

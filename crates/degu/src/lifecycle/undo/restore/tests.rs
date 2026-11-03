@@ -99,6 +99,7 @@ fn sealed_blocker_runs_after_identity_capture_and_before_log_or_rename() {
             assert_eq!(path, entry);
             Some("sealed WAL retains authority".to_string())
         },
+        false,
     )
     .unwrap();
 

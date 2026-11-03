@@ -42,6 +42,10 @@ impl OperationLog {
         file.write_all(line.as_bytes())
     }
 
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(super) fn read(&self) -> Result<Vec<OpRecord>> {
         read_records(&self.path, LineFailure::Skip)
     }

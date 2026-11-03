@@ -121,12 +121,23 @@ pub(in crate::lifecycle::stage) fn stage_finding_with_log(
     // and a late write, so it is what later tells this object from a successor.
     let (object_handle, parent_handle) = if request.moved_by_path {
         let source = request.finding.path();
-        (
-            degu_core::oplog::ObjectHandle::capture(source),
-            source
-                .parent()
-                .and_then(crate::lifecycle::identity::parent_handle),
-        )
+        let object_handle = degu_core::oplog::ObjectHandle::capture(source);
+        let parent_handle = source
+            .parent()
+            .and_then(crate::lifecycle::identity::parent_handle);
+        // With no way to tell this directory from a later one, an undo would have to
+        // refuse. Better to say so now, while the tree is still where it was.
+        if parent_handle.is_none() {
+            let reason = release_failed_reservation(
+                &request,
+                format!(
+                    "the filesystem of {} gives no file handle or birth time, so a later undo could not tell its directory from a new one at that path; nothing was moved",
+                    request.finding.path().display()
+                ),
+            );
+            return StageOutcome::terminal(CleanExecution::stage_failed(request.finding, reason));
+        }
+        (object_handle, parent_handle)
     } else {
         (None, None)
     };

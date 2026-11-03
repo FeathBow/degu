@@ -30,9 +30,15 @@ pub(crate) fn undo_group(
     engine: Option<&mut ReadyStagingEngine>,
     blocker: &dyn Fn(&Path) -> Option<String>,
     wanted: Option<&str>,
+    anchorless: bool,
 ) -> Result<Option<UndoReport>> {
     let log = OperationLog::new(ctx);
-    let records = log.read()?;
+    // With no anchor, these lines are all that says what may be restored.
+    let records = if anchorless {
+        log.read_strict()?
+    } else {
+        log.read()?
+    };
     let legacy_selection = match wanted {
         // Finding the named group is not the same as being able to undo it: a
         // group whose staging never moved is still recorded, and acting on it
@@ -88,7 +94,7 @@ pub(crate) fn undo_group(
         .unwrap_or_else(|| "-".to_string());
     let span = tracing::info_span!(target: "degu", "undo", reclamation_id = %reclamation_label);
     let _guard = span.enter();
-    let report = restore_selection(&log, selection, blocker)?;
+    let report = restore_selection(&log, selection, blocker, anchorless)?;
     trace_summary(&report, &reclamation_label);
     Ok(Some(report))
 }
@@ -186,6 +192,14 @@ fn undo_group_verified(
     let mut recovery_blocked = false;
     for (entry, anchor) in group {
         let (original, trash_entry) = projected_paths(&anchor, entry);
+        if let Err(error) = super::storage::require_entry_lock(&trash_entry) {
+            report.failed.push(UndoFailedEntry {
+                path: original,
+                trash_entry,
+                reason: format!("{error:#}"),
+            });
+            continue;
+        }
         if entry.state() == TransactionState::UndoConflict {
             report.ambiguous.push(UndoAmbiguousEntry {
                 path: original,

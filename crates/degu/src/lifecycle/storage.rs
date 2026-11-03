@@ -404,13 +404,17 @@ static TRASH_ROOT_LOCKS: std::sync::Mutex<BTreeMap<PathBuf, std::fs::File>> =
 /// all share. What a session assumes of its trash needs a lock they all see. Beside
 /// the root rather than in it, where a listing would take it for an object.
 pub(crate) fn hold_trash_root_lock(root: &Path) -> Result<()> {
+    // One root, however it is spelled: `flock` excludes a second open of the same file
+    // even from this process, and a log line and the registry can spell it differently.
+    let root = std::fs::canonicalize(root)
+        .with_context(|| format!("failed to resolve trash root {}", root.display()))?;
     let mut held = TRASH_ROOT_LOCKS
         .lock()
         .map_err(|_| anyhow::anyhow!("a previous trash root lock attempt panicked"))?;
-    if held.contains_key(root) {
+    if held.contains_key(&root) {
         return Ok(());
     }
-    let path = trash_root_lock_path(root);
+    let path = trash_root_lock_path(&root);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -421,10 +425,10 @@ pub(crate) fn hold_trash_root_lock(root: &Path) -> Result<()> {
         .with_context(|| format!("failed to open trash root lock {}", path.display()))?;
     match file.try_lock() {
         Ok(()) => {
-            held.insert(root.to_path_buf(), file);
+            held.insert(root, file);
             Ok(())
         }
-        Err(std::fs::TryLockError::WouldBlock) => Err(TrashRootBusy(root.to_path_buf()).into()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(TrashRootBusy(root).into()),
         Err(std::fs::TryLockError::Error(error)) => {
             Err(error).with_context(|| format!("failed to lock trash root lock {}", path.display()))
         }
@@ -443,6 +447,22 @@ fn trash_root_lock_path(root: &Path) -> PathBuf {
     let mut name = root.as_os_str().to_os_string();
     name.push(".lock");
     PathBuf::from(name)
+}
+
+/// The lock anything that changes `root` needs first. A restore, a claim, its rollback,
+/// a deletion and housekeeping all count, and when the lock cannot be had they do not
+/// happen in that root. Only a cross-mount root has one: the state trash sits under the
+/// mutation lock, in the same state directory.
+pub(crate) fn require_root_lock(root: &Path) -> Result<()> {
+    if root.file_name() == Some(std::ffi::OsStr::new(CROSS_DEVICE_TRASH_NAME)) {
+        return hold_trash_root_lock(root);
+    }
+    Ok(())
+}
+
+/// [`require_root_lock`] for the root an entry sits in.
+pub(crate) fn require_entry_lock(entry: &Path) -> Result<()> {
+    entry.parent().map_or(Ok(()), require_root_lock)
 }
 
 /// Lets go of the trash root locks when a mutation session ends.
@@ -468,8 +488,8 @@ impl Drop for TrashRootLocks {
 ///
 /// Only someone else holding a lock stops the session here. A root that cannot be
 /// locked for any other reason, because it is unmounted, read-only or on a filesystem
-/// with no `flock`, is left for the operation that needs it to report: staging there
-/// goes through [`hold_trash_root_lock`] again and refuses.
+/// with no `flock`, need not matter to a session that does nothing there. Whatever
+/// does something there asks again through [`require_root_lock`] and does not go on.
 pub(crate) fn lock_trash_roots(ctx: &DetectCtx) -> Result<TrashRootLocks> {
     let locks = TrashRootLocks(());
     let registered = read_registered_trash_roots(&trashroots_registry(ctx)).unwrap_or_default();

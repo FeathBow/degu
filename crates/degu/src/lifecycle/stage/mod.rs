@@ -50,6 +50,9 @@ pub(crate) fn execute_clean(
         purge,
         recheck,
     };
+    if by_path.session_anchorless {
+        require_readable_log(&by_path.log)?;
+    }
     if let Some(engine) = sealed_staging {
         let mut run = production::ProductionRun {
             ctx,
@@ -100,6 +103,19 @@ pub(crate) fn execute_clean(
         .items_with_identities()
         .map(|(finding, identity)| execute_finding(&by_path, finding, identity))
         .collect())
+}
+
+/// On this route every undo and every later mutation needs the whole log, so a line
+/// that cannot be read would turn the first entry staged after it into one nothing can
+/// restore. Better to stop while everything is still where it was. Getting this far
+/// means the trash this account knows is empty, so nothing depends on the old lines.
+fn require_readable_log(log: &OperationLog) -> anyhow::Result<()> {
+    log.read_strict().map(|_| ()).map_err(|error| {
+        anyhow::anyhow!(
+            "{error:#}; nothing was moved, because a clean here could not be undone past that line. The trash this account knows is empty, so nothing depends on the old lines: move {} aside and clean again",
+            log.path().display()
+        )
+    })
 }
 
 /// Whether `path`'s parent is positively on a filesystem sealed staging refuses.
@@ -180,9 +196,11 @@ fn prepare_trash_root(ctx: &DetectCtx, path: &Path, anchorless: bool) -> Result<
     let expected_name = if cross_device { ".degu-trash" } else { "trash" };
     let trash_root =
         ensure_managed_trash_root(&trash_root, expected_name).map_err(|error| error.to_string())?;
-    prepare_claims_dir(&trash_root).map_err(|error| error.to_string())?;
     if cross_device {
         super::storage::hold_trash_root_lock(&trash_root).map_err(|error| format!("{error:#}"))?;
+    }
+    prepare_claims_dir(&trash_root).map_err(|error| error.to_string())?;
+    if cross_device {
         if anchorless && let Some(refusal) = super::storage::unproven_new_root(ctx, &trash_root) {
             return Err(refusal);
         }

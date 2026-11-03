@@ -18,6 +18,7 @@ const CLAIMS: &str = "DEGU_INTEGRATION_TEST_NO_RENAME_FLAG";
 const NO_ANCHOR: &str = "DEGU_INTEGRATION_TEST_NO_ANCHOR";
 const CANNOT_SEAL: &str = "DEGU_INTEGRATION_TEST_CANNOT_SEAL";
 const FILE_HANDLES: &str = "DEGU_INTEGRATION_TEST_FILE_HANDLES";
+const NO_HANDLES: &str = "DEGU_INTEGRATION_TEST_NO_FILE_HANDLES";
 
 /// The legacy lifecycle under the integration anchor, with the fallback forced.
 fn degu(home: &Path, state: &Path, args: &[&str]) -> Output {
@@ -106,6 +107,7 @@ fn claimed_purge_deletes() {
 struct Anchorless {
     home: tempfile::TempDir,
     state: tempfile::TempDir,
+    no_handles: Option<&'static str>,
 }
 
 impl Anchorless {
@@ -113,6 +115,7 @@ impl Anchorless {
         let this = Self {
             home: tempfile::tempdir().unwrap(),
             state: tempfile::tempdir().unwrap(),
+            no_handles: None,
         };
         for directory in [this.home.path(), this.state.path()] {
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -132,6 +135,7 @@ impl Anchorless {
         let this = Self {
             home: tempfile::tempdir_in(shared).ok()?,
             state: tempfile::tempdir_in(shared).ok()?,
+            no_handles: None,
         };
         for directory in [this.home.path(), this.state.path()] {
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -156,6 +160,9 @@ impl Anchorless {
             .env(CLAIMS, "1")
             .env(FILE_HANDLES, "1")
             .args(args);
+        if let Some(level) = self.no_handles {
+            command.env(NO_HANDLES, level);
+        }
         command
     }
 
@@ -171,13 +178,32 @@ impl Anchorless {
 
     fn refused(&self, args: &[&str], reason: &str) {
         let output = self.run(args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        // A whole command refused says so on stderr, and one entry refused in a report.
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(!output.status.success(), "{args:?} was not refused");
-        assert!(stderr.contains(reason), "{args:?}: {stderr}");
+        assert!(said.contains(reason), "{args:?}: {said}");
     }
 
     fn staged(&self) -> PathBuf {
         self.state.path().join("degu/trash/0001-pip")
+    }
+
+    /// As if a root's registration went missing, or was forgotten while it was unmounted.
+    fn forget_roots(&self) {
+        std::fs::write(self.state.path().join("degu/trashroots"), b"").unwrap();
+    }
+
+    /// Something at the lock's name that cannot be opened as one.
+    fn block_root_lock(&self) {
+        let lock = self.home.path().join(".degu-trash.lock");
+        if lock.exists() {
+            std::fs::rename(&lock, self.home.path().join("lock-aside")).unwrap();
+        }
+        std::fs::create_dir(lock).unwrap();
     }
 
     /// A cross-mount root this account has registered, as a clean would have left it.
@@ -467,10 +493,12 @@ fn corrupt_line_strands_account() {
     }
 }
 
-/// With nothing in the trash there is nothing to prove, and a torn line from an old
-/// crash does not take the account away.
+/// A torn line from an old crash proves nothing about an empty trash, so looking at
+/// the account stays possible. A clean is another matter: every undo after it would
+/// have to read past that line, so it stops first, with nothing moved, and what it
+/// says to do works.
 #[test]
-fn corrupt_line_leaves_empty_trash() {
+fn corrupt_line_stops_clean() {
     let account = Anchorless::new();
     let cache = make_cache(account.home.path(), "pip");
     account.ok(&["clean", "--only", "pip", "--yes"]);
@@ -479,8 +507,16 @@ fn corrupt_line_leaves_empty_trash() {
     log.extend_from_slice(b"{\"torn\"\n");
     std::fs::write(account.ops(), log).unwrap();
 
+    account.ok(&["doctor", "--json"]);
+    account.ok(&["clean", "-n", "--only", "pip"]);
+    account.refused(&["clean", "--only", "pip", "--yes"], "aside");
+    assert!(cache.exists());
+
+    std::fs::rename(account.ops(), account.state.path().join("ops-aside")).unwrap();
     account.ok(&["clean", "--only", "pip", "--yes"]);
     assert!(!cache.exists());
+    account.ok(&["undo"]);
+    assert!(cache.join("http-v2/a/body").is_file());
 }
 
 /// A line saying the last entry of this name was restored says nothing about an
@@ -542,6 +578,191 @@ fn registered_root_needs_evidence() {
     std::fs::create_dir(&other).unwrap();
 
     account.stranded(&other, "not shown by this account's log");
+}
+
+/// What the gate lists is the roots this account has registered, and a log line can
+/// name another, with the registration lost or forgotten while the root was unmounted.
+/// So undo asks of each entry it picks. A line with no marker may be the projection of
+/// a sealed entry, and moving that would go around the WAL.
+#[test]
+fn unlisted_sealed_line_stays() {
+    let Some(account) = Anchorless::apart() else {
+        return;
+    };
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    account.edit_ops(|record| {
+        record.as_object_mut().unwrap().remove("moved_by_path");
+    });
+    account.forget_roots();
+    let entry = account.home.path().join(".degu-trash/0001-pip");
+
+    account.ok(&["doctor", "--json"]);
+    account.refused(&["undo"], "was not staged by path");
+    assert!(entry.is_dir());
+    assert!(!cache.exists());
+}
+
+/// Authorizing needs the whole log there too: a bad line may say something about it.
+#[test]
+fn unlisted_needs_whole_log() {
+    let Some(account) = Anchorless::apart() else {
+        return;
+    };
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    account.forget_roots();
+    let mut log = std::fs::read(account.ops()).unwrap();
+    log.extend_from_slice(b"{\"torn\"\n");
+    std::fs::write(account.ops(), log).unwrap();
+
+    account.refused(&["undo"], "is corrupt");
+    assert!(!cache.exists());
+}
+
+/// A line that does vouch for its entry restores, once it holds that root's lock. It
+/// had no chance of taking it at the session start, not knowing the root.
+#[test]
+fn unlisted_entry_takes_lock() {
+    let Some(account) = Anchorless::apart() else {
+        return;
+    };
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    if !account.has_handles() {
+        return;
+    }
+    account.forget_roots();
+    let held = std::fs::File::create(account.home.path().join(".degu-trash.lock")).unwrap();
+    held.try_lock().unwrap();
+
+    account.refused(&["undo"], "holds the lock on trash root");
+    assert!(!cache.exists());
+
+    drop(held);
+    account.ok(&["undo"]);
+    assert!(cache.join("http-v2/a/body").is_file());
+}
+
+/// `trash purge` chooses from what it lists, so naming an entry in a root this account
+/// does not know gets nowhere near it. Nothing in the log can talk it round.
+#[test]
+fn named_purge_stays_listed() {
+    let Some(account) = Anchorless::apart() else {
+        return;
+    };
+    make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    account.forget_roots();
+    let entry = std::fs::canonicalize(account.home.path())
+        .unwrap()
+        .join(".degu-trash/0001-pip");
+
+    account.refused(
+        &[
+            "trash",
+            "purge",
+            "--yes",
+            "--entry",
+            entry.to_str().unwrap(),
+        ],
+        "not a managed entry",
+    );
+    assert!(entry.is_dir());
+}
+
+/// A root that cannot be locked is no reason to stop a session that does nothing there,
+/// but nothing happens in it either. Without the lock a restore's source is not private,
+/// and another node could be reusing the name it is about to unlink.
+#[test]
+fn unlockable_root_stops_work() {
+    let Some(account) = Anchorless::apart() else {
+        return;
+    };
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    account.block_root_lock();
+    let entry = account.home.path().join(".degu-trash/0001-pip");
+    let reason = "failed to open trash root lock";
+
+    account.refused(&["undo"], reason);
+    assert!(!cache.exists());
+    assert!(entry.is_dir());
+    account.refused(&["trash", "purge", "--yes"], reason);
+    assert!(entry.is_dir());
+    account.edit_ops(age_records);
+    let other = make_cache(account.home.path(), "go-build");
+    let output = account.run(&["clean", "--only", "go-build", "--yes"]);
+    assert!(!output.status.success());
+    assert!(entry.is_dir(), "expiry went ahead with no lock");
+    assert!(other.exists(), "staged into a root it could not lock");
+}
+
+/// And one that has nothing to do with this clean does not get in its way.
+#[test]
+fn unused_unlockable_root_passes() {
+    let account = Anchorless::new();
+    let cache = make_cache(account.home.path(), "pip");
+    account.register_root();
+    std::fs::create_dir(account.home.path().join(".degu-trash.lock")).unwrap();
+
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    assert!(account.staged().is_dir());
+    account.ok(&["undo"]);
+    assert!(cache.join("http-v2/a/body").is_file());
+}
+
+/// With no handle a clean and an undo still work, the object held to its exact identity
+/// and its directory to its birth time.
+#[test]
+fn no_handle_round_trips() {
+    let mut account = Anchorless::new();
+    account.no_handles = Some("handles");
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    let text = std::fs::read_to_string(account.ops()).unwrap();
+    assert!(!text.contains("object_handle"), "{text}");
+    assert!(text.contains("parent_handle"), "{text}");
+    account.ok(&["undo"]);
+    assert!(cache.join("http-v2/a/body").is_file());
+}
+
+/// A directory with neither handle nor birth time could not be told from a later one
+/// at its path. Staging would leave an undo that has to refuse, so it does not start.
+#[test]
+fn no_generation_stays_put() {
+    let mut account = Anchorless::new();
+    account.no_handles = Some("generations");
+    let cache = make_cache(account.home.path(), "pip");
+
+    let output = account.run(&["clean", "--only", "pip", "--yes"]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{said}");
+    assert!(said.contains("no file handle or birth time"), "{said}");
+    assert!(cache.join("http-v2/a/body").is_file());
+}
+
+/// Device and inode are not enough for the directory, on a record with no generation.
+#[test]
+fn missing_parent_handle_refuses() {
+    let account = Anchorless::new();
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    if !account.has_handles() {
+        return;
+    }
+    account.edit_ops(|record| {
+        record.as_object_mut().unwrap().remove("parent_handle");
+    });
+
+    let output = account.run(&["undo"]);
+    assert!(!output.status.success());
+    assert!(!cache.exists());
+    assert!(account.staged().is_dir());
 }
 
 /// The first clean to use a cross-mount root takes it on trust from nothing: this
@@ -750,6 +971,7 @@ struct Mixed {
     home: tempfile::TempDir,
     state: tempfile::TempDir,
     anchor: PathBuf,
+    no_handles: Option<&'static str>,
 }
 
 impl Mixed {
@@ -765,6 +987,7 @@ impl Mixed {
             home,
             state,
             anchor,
+            no_handles: None,
         })
     }
 
@@ -786,6 +1009,7 @@ impl Mixed {
             home,
             state,
             anchor,
+            no_handles: None,
         })
     }
 
@@ -831,8 +1055,15 @@ impl Mixed {
         self.output(by_path, &["undo"])
     }
 
+    /// As a filesystem that gives no handle: overlay, or a FUSE mount.
+    fn without_handles(mut self) -> Self {
+        self.no_handles = Some("handles");
+        self
+    }
+
     fn output(&self, by_path: &Path, args: &[&str]) -> Output {
-        Command::new(assert_cmd::cargo::cargo_bin("degu"))
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin("degu"));
+        command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.home.path())
@@ -843,9 +1074,11 @@ impl Mixed {
             .env(CANNOT_SEAL, by_path)
             .env(FILE_HANDLES, "1")
             .args(args)
-            .arg("--json")
-            .output()
-            .unwrap()
+            .arg("--json");
+        if let Some(level) = self.no_handles {
+            command.env(NO_HANDLES, level);
+        }
+        command.output().unwrap()
     }
 
     fn ops(&self) -> PathBuf {
@@ -960,6 +1193,107 @@ fn reused_inode_stays_put() {
         entry.exists(),
         "expiry deleted an object it could not identify"
     );
+}
+
+/// Nothing but the exact identity to go on, and a rename that moved the ctime, so a
+/// pending line cannot say whether this is the object or one holding its inode number
+/// since. It stays ambiguous: undo will not restore it and expiry will not delete it.
+#[test]
+fn no_handle_pending_stays() {
+    let Some(account) = Mixed::new() else {
+        return;
+    };
+    let account = account.without_handles();
+    let by_path = account.seed("go-build");
+    account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
+    let entry = staged_entry(&account.ops());
+    keep_pending_line(&account.ops());
+
+    let refused = account.undo_output(&by_path);
+    assert!(!by_path.exists(), "{refused:?}");
+    assert!(entry.exists());
+
+    edit_log(&account.ops(), age_records);
+    let pip = account.seed("pip");
+    account.clean(&by_path, &["pip"], &[(&pip, "seal_wal")]);
+    assert!(entry.exists(), "expiry took an ambiguous entry as staged");
+}
+
+/// The same with the inode really coming back, which is what the rule is for.
+#[cfg(target_os = "linux")]
+#[test]
+fn pending_inode_returns() {
+    let Some(account) = Mixed::new() else {
+        return;
+    };
+    let account = account.without_handles();
+    let by_path = account.seed("go-build");
+    account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
+    let entry = staged_entry(&account.ops());
+    keep_pending_line(&account.ops());
+    if !take_over_inode(&entry, account.state.path()) {
+        return;
+    }
+    std::fs::write(entry.join("successor"), b"not what was staged").unwrap();
+
+    let refused = account.undo_output(&by_path);
+    assert!(!by_path.exists(), "{refused:?}");
+
+    edit_log(&account.ops(), age_records);
+    let pip = account.seed("pip");
+    account.clean(&by_path, &["pip"], &[(&pip, "seal_wal")]);
+    assert_eq!(
+        std::fs::read(entry.join("successor")).unwrap(),
+        b"not what was staged"
+    );
+}
+
+/// The directory it restores into, gone and replaced by one holding its inode number.
+/// With no handle its birth time is what differs, and device and inode would not.
+#[cfg(target_os = "linux")]
+#[test]
+fn parent_inode_returns() {
+    let Some(account) = Mixed::new() else {
+        return;
+    };
+    let account = account.without_handles();
+    let by_path = account.seed("go-build");
+    account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
+    let parent = by_path.parent().unwrap().to_path_buf();
+    if !take_over_inode(&parent, account.state.path()) {
+        return;
+    }
+
+    let refused = account.undo_output(&by_path);
+    assert!(!by_path.exists(), "{refused:?}");
+    assert!(staged_entry(&account.ops()).exists());
+}
+
+/// A sealed entry in a cross-mount root needs that root's lock too, for an undo and for
+/// a purge, and gets on with both once it can have it.
+#[test]
+fn sealed_needs_root_lock() {
+    let Some(account) = Mixed::apart() else {
+        return;
+    };
+    let by_path = account.seed("go-build");
+    let sealed = account.seed("pip");
+    account.clean(&by_path, &["pip"], &[(&sealed, "seal_wal")]);
+    let lock = account.home.path().join(".degu-trash.lock");
+    std::fs::rename(&lock, account.home.path().join("lock-aside")).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+
+    let refused = account.undo_output(&by_path);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(!sealed.exists());
+    let refused = account.output(&by_path, &["trash", "purge", "--yes"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    let entry = staged_entry(&account.ops());
+    assert!(entry.exists());
+
+    std::fs::rename(&lock, account.home.path().join("lock-dir-aside")).unwrap();
+    account.undo(&by_path);
+    assert!(sealed.exists());
 }
 
 /// An anchor that exists says what is sealed, so a root this session has not heard of

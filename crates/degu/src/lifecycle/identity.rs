@@ -119,8 +119,9 @@ impl EntryIdentity {
     }
 
     /// [`Self::rename_verified_into_parent`] for an entry moved by path. Its parent
-    /// is held to its file handle: another node of a network filesystem numbers the
-    /// mount differently, and the handle is the same on all of them.
+    /// is held to its generation, a file handle where there is one: another node of a
+    /// network filesystem numbers the mount differently, the handle is the same on all
+    /// of them, and either one still differs for a directory that took over the inode.
     pub(crate) fn rename_by_path_into_parent(
         &self,
         source: &Path,
@@ -425,12 +426,12 @@ pub(in crate::lifecycle) fn open_parent_verified(
     Ok(fd)
 }
 
-/// The file handle of the directory `logical_parent` leads to, following symlinks
-/// the way a restore will.
+/// The generation of the directory `logical_parent` leads to, following symlinks the
+/// way a restore will.
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub(crate) fn parent_handle(logical_parent: &Path) -> Option<degu_core::oplog::ObjectHandle> {
     let fd = open_directory_following(logical_parent).ok()?;
-    degu_core::oplog::ObjectHandle::of_fd(&fd)
+    degu_core::oplog::ObjectHandle::directory_generation(&fd)
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
@@ -444,7 +445,7 @@ fn open_parent_by_handle(
     expected: &degu_core::oplog::ObjectHandle,
 ) -> io::Result<rustix::fd::OwnedFd> {
     let fd = open_directory_following(logical_parent)?;
-    if degu_core::oplog::ObjectHandle::of_fd(&fd).as_ref() != Some(expected) {
+    if degu_core::oplog::ObjectHandle::directory_generation(&fd).as_ref() != Some(expected) {
         return Err(identity_changed(logical_parent, "since it was staged"));
     }
     Ok(fd)

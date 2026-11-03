@@ -136,20 +136,21 @@ fn no_handle_identifies_exactly() {
     }
 }
 
-/// A pending record's rename moves the ctime, and only that, either way.
+/// A pending record's rename moves the ctime. A sealed record can allow for that, with
+/// a WAL behind it. One moved by path with no handle has nothing else to go on, so it
+/// stays exact and the entry stays ambiguous: a new object can hold the inode by now.
 #[test]
-fn no_handle_pending_keeps_object() {
+fn no_handle_pending_needs_exact() {
     let path = Path::new("/nonexistent");
+    let renamed = ObjectIdentity {
+        ctime_seconds: 200,
+        ..RECORDED
+    };
+    assert!(identified(false, RECORDED).pending_identifies(&renamed, path));
+    assert!(!identified(true, RECORDED).pending_identifies(&renamed, path));
+    assert!(identified(true, RECORDED).pending_identifies(&RECORDED, path));
     for moved_by_path in [true, false] {
-        let record = identified(moved_by_path, RECORDED);
-        assert!(record.pending_identifies(
-            &ObjectIdentity {
-                ctime_seconds: 200,
-                ..RECORDED
-            },
-            path
-        ));
-        assert!(!record.pending_identifies(
+        assert!(!identified(moved_by_path, RECORDED).pending_identifies(
             &ObjectIdentity {
                 inode: 43,
                 ..RECORDED
@@ -157,6 +158,35 @@ fn no_handle_pending_keeps_object() {
             path
         ));
     }
+}
+
+/// A directory's ctime moves with every child, so it needs something else that does
+/// not. A later directory holding the same path differs in it, handle or not.
+#[test]
+fn generation_tells_directories_apart() {
+    let root = tempfile::tempdir().unwrap();
+    let (first, second) = (root.path().join("first"), root.path().join("second"));
+    std::fs::create_dir(&first).unwrap();
+    let opened = std::fs::File::open(&first).unwrap();
+    let Some(before) = ObjectHandle::directory_generation(&opened) else {
+        return;
+    };
+    std::fs::write(first.join("child"), b"changes the ctime").unwrap();
+    assert_eq!(
+        ObjectHandle::directory_generation(&opened).as_ref(),
+        Some(&before)
+    );
+    std::fs::rename(&first, &second).unwrap();
+    assert_eq!(
+        ObjectHandle::directory_generation(&opened).as_ref(),
+        Some(&before)
+    );
+    std::fs::create_dir(&first).unwrap();
+    let later = std::fs::File::open(&first).unwrap();
+    assert_ne!(
+        ObjectHandle::directory_generation(&later).as_ref(),
+        Some(&before)
+    );
 }
 
 #[test]

@@ -119,16 +119,16 @@ impl EntryIdentity {
     }
 
     /// [`Self::rename_verified_into_parent`] for an entry moved by path. Its parent
-    /// is held to kind and inode: another node of a network filesystem numbers the
-    /// mount differently, and on this path that says nothing about the directory.
+    /// is held to its file handle: another node of a network filesystem numbers the
+    /// mount differently, and the handle is the same on all of them.
     pub(crate) fn rename_by_path_into_parent(
         &self,
         source: &Path,
         destination: &Path,
-        destination_parent: ObjectIdentity,
+        parent_handle: &degu_core::oplog::ObjectHandle,
     ) -> Result<Self, RenameFailure> {
         let (parent, basename) = split_destination(destination).map_err(RenameFailure::Source)?;
-        let parent_fd = open_parent_same_inode(parent, destination_parent).map_err(|error| {
+        let parent_fd = open_parent_by_handle(parent, parent_handle).map_err(|error| {
             RenameFailure::UnauthenticatedParent {
                 parent: parent.to_path_buf(),
                 error,
@@ -244,7 +244,7 @@ fn rename_with_flag<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
     destination: &Path,
 ) -> Option<io::Result<()>> {
     #[cfg(debug_assertions)]
-    if std::env::var_os("DEGU_INTEGRATION_TEST_RENAME_CLAIMS").is_some() {
+    if std::env::var_os("DEGU_INTEGRATION_TEST_NO_RENAME_FLAG").is_some() {
         return None;
     }
     match rustix::fs::renameat_with(
@@ -297,10 +297,10 @@ fn destination_cannot_seal<D: rustix::fd::AsFd>(destination_dir: D, destination:
     )
 }
 
-/// For a destination in degu's private trash, under the mutation lock, where
-/// nothing else makes names: look, then rename. There is no unlink, so if `source`
-/// is swapped first, the rename takes the replacement into the trash, where it stays
-/// and the caller's identity comparison reports it, rather than destroying anything.
+/// Look, then rename, for a destination in degu's own trash, under the locks a
+/// session holds there. There is no unlink, so if `source` is swapped first, the
+/// rename takes the replacement into the trash, where it stays and the caller's
+/// identity comparison reports it, rather than destroying anything.
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn rename_if_absent<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
     source_dir: S,
@@ -321,74 +321,34 @@ fn rename_if_absent<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
 
 /// For a restore: the source is in degu's private trash and the destination is a
 /// path other programs use, where a cache tool may recreate the name at any moment.
-/// So the name is claimed first. `link` fails on a taken name for anything but a
-/// directory, and the unlink that follows can only hit the private source. A
-/// directory takes an empty placeholder, which a plain rename replaces only while
-/// it is still empty.
+/// `link` fails on a taken name for anything but a directory, and the unlink that
+/// follows can only reach the private source. A directory cannot be linked, and a
+/// plain rename already refuses any destination with something in it, so there is
+/// nothing to gain from claiming the name first. What remains is the instant between
+/// looking and renaming: an empty directory that appears there is replaced.
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-fn rename_by_claiming<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
+fn restore_without_flag<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
     source_dir: S,
     source: &Path,
     destination_dir: D,
     destination: &Path,
 ) -> io::Result<()> {
-    use rustix::fs::{AtFlags, FileType, Mode};
+    use rustix::fs::{AtFlags, FileType};
     let observed = rustix::fs::statat(&source_dir, source, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(observed.st_mode) != FileType::Directory {
-        rustix::fs::linkat(
-            &source_dir,
-            source,
-            &destination_dir,
-            destination,
-            AtFlags::empty(),
-        )?;
-        // Not a deletion: the object just gained the destination name, and this
-        // retires the other one, which is what a rename does in one step.
-        #[allow(clippy::disallowed_methods)]
-        return rustix::fs::unlinkat(&source_dir, source, AtFlags::empty())
-            .map_err(io::Error::from);
+    if FileType::from_raw_mode(observed.st_mode) == FileType::Directory {
+        return rename_if_absent(source_dir, source, destination_dir, destination);
     }
-    rustix::fs::mkdirat(&destination_dir, destination, Mode::RWXU)?;
-    let placeholder = rustix::fs::statat(&destination_dir, destination, AtFlags::SYMLINK_NOFOLLOW)?;
-    move_onto_placeholder(
-        source_dir,
+    rustix::fs::linkat(
+        &source_dir,
         source,
-        destination_dir,
+        &destination_dir,
         destination,
-        &placeholder,
-    )
-}
-
-/// The second half of claiming a directory's name. Moves only onto the placeholder
-/// this claim made and otherwise leaves both sides as they were. The window between
-/// the look and the rename remains: a directory swapped in there and still empty is
-/// replaced, which is the most this protocol can cost anyone.
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
-fn move_onto_placeholder<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
-    source_dir: S,
-    source: &Path,
-    destination_dir: D,
-    destination: &Path,
-    placeholder: &rustix::fs::Stat,
-) -> io::Result<()> {
-    use rustix::fs::AtFlags;
-    use rustix::io::Errno;
-    let is_ours = || {
-        rustix::fs::statat(&destination_dir, destination, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
-            |current| current.st_dev == placeholder.st_dev && current.st_ino == placeholder.st_ino,
-        )
-    };
-    if !is_ours() {
-        return Err(Errno::EXIST.into());
-    }
-    rustix::fs::renameat(&source_dir, source, &destination_dir, destination).map_err(|error| {
-        if is_ours() {
-            // Removes only what is still empty, so never anything a racer put there.
-            #[allow(clippy::disallowed_methods)]
-            let _ = rustix::fs::unlinkat(&destination_dir, destination, AtFlags::REMOVEDIR);
-        }
-        not_empty_is_taken(error)
-    })
+        AtFlags::empty(),
+    )?;
+    // Not a deletion: the object just gained the destination name, and this retires
+    // the other one, which is what a rename does in one step.
+    #[allow(clippy::disallowed_methods)]
+    rustix::fs::unlinkat(&source_dir, source, AtFlags::empty()).map_err(io::Error::from)
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -465,23 +425,35 @@ pub(in crate::lifecycle) fn open_parent_verified(
     Ok(fd)
 }
 
+/// The file handle of the directory `logical_parent` leads to, following symlinks
+/// the way a restore will.
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-fn open_parent_same_inode(
+pub(crate) fn parent_handle(logical_parent: &Path) -> Option<degu_core::oplog::ObjectHandle> {
+    let fd = open_directory_following(logical_parent).ok()?;
+    degu_core::oplog::ObjectHandle::of_fd(&fd)
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+pub(crate) fn parent_handle(_logical_parent: &Path) -> Option<degu_core::oplog::ObjectHandle> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn open_parent_by_handle(
     logical_parent: &Path,
-    expected: ObjectIdentity,
+    expected: &degu_core::oplog::ObjectHandle,
 ) -> io::Result<rustix::fd::OwnedFd> {
     let fd = open_directory_following(logical_parent)?;
-    let opened = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
-    if !crate::lifecycle::trash::parent_identity(&opened).same_inode(&expected) {
+    if degu_core::oplog::ObjectHandle::of_fd(&fd).as_ref() != Some(expected) {
         return Err(identity_changed(logical_parent, "since it was staged"));
     }
     Ok(fd)
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-fn open_parent_same_inode(
+fn open_parent_by_handle(
     _logical_parent: &Path,
-    _expected: ObjectIdentity,
+    _expected: &degu_core::oplog::ObjectHandle,
 ) -> io::Result<rustix::fd::OwnedFd> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -507,7 +479,7 @@ fn rename_into_noreplace(
     basename: &std::ffi::OsStr,
 ) -> io::Result<()> {
     rename_with_flag(rustix::fs::CWD, source, parent_fd, Path::new(basename)).unwrap_or_else(|| {
-        rename_by_claiming(rustix::fs::CWD, source, parent_fd, Path::new(basename))
+        restore_without_flag(rustix::fs::CWD, source, parent_fd, Path::new(basename))
     })
 }
 
@@ -638,7 +610,7 @@ mod tests {
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("file"), b"kept").unwrap();
         let before = std::fs::metadata(&source).unwrap();
-        super::rename_by_claiming(CWD, &source, CWD, &destination).unwrap();
+        super::restore_without_flag(CWD, &source, CWD, &destination).unwrap();
         assert!(!source.exists());
         assert_eq!(std::fs::read(destination.join("file")).unwrap(), b"kept");
         // The move has to be the source itself, not a copy into the placeholder.
@@ -650,7 +622,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (source, destination) = (root.path().join("source"), root.path().join("destination"));
         std::fs::write(&source, b"kept").unwrap();
-        super::rename_by_claiming(CWD, &source, CWD, &destination).unwrap();
+        super::restore_without_flag(CWD, &source, CWD, &destination).unwrap();
         assert!(!source.exists());
         assert_eq!(std::fs::read(&destination).unwrap(), b"kept");
     }
@@ -660,7 +632,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (source, destination) = (root.path().join("source"), root.path().join("destination"));
         std::os::unix::fs::symlink("no-such-target", &source).unwrap();
-        super::rename_by_claiming(CWD, &source, CWD, &destination).unwrap();
+        super::restore_without_flag(CWD, &source, CWD, &destination).unwrap();
         assert!(source.symlink_metadata().is_err());
         assert_eq!(
             std::fs::read_link(&destination).unwrap().to_str(),
@@ -679,7 +651,7 @@ mod tests {
         let file = root.path().join("file");
         std::fs::write(&file, b"kept").unwrap();
         for source in [&directory, &file] {
-            let error = super::rename_by_claiming(CWD, source, CWD, &taken).unwrap_err();
+            let error = super::restore_without_flag(CWD, source, CWD, &taken).unwrap_err();
             assert_eq!(
                 error.kind(),
                 std::io::ErrorKind::AlreadyExists,
@@ -690,56 +662,86 @@ mod tests {
         assert_eq!(std::fs::read_dir(&taken).unwrap().count(), 0);
     }
 
-    fn placeholder_at(path: &std::path::Path) -> rustix::fs::Stat {
-        std::fs::create_dir(path).unwrap();
-        rustix::fs::statat(CWD, path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).unwrap()
-    }
-
-    // Someone wrote into the placeholder after it was made: their file stays, the
-    // source stays, and the caller hears the name is taken.
+    // A name that shows up with something in it stays: a plain rename refuses it,
+    // and the caller hears the name is taken.
     #[test]
-    fn filled_placeholder_refuses() {
+    fn nonempty_destination_refuses() {
         let root = tempfile::tempdir().unwrap();
         let (source, destination) = (root.path().join("source"), root.path().join("destination"));
         std::fs::create_dir(&source).unwrap();
-        let placeholder = placeholder_at(&destination);
-        std::fs::write(destination.join("racer"), b"theirs").unwrap();
-        let error = super::move_onto_placeholder(CWD, &source, CWD, &destination, &placeholder)
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("theirs"), b"theirs").unwrap();
+        let error = rustix::fs::renameat(CWD, &source, CWD, &destination)
+            .map_err(super::not_empty_is_taken)
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert!(source.is_dir());
-        assert_eq!(std::fs::read(destination.join("racer")).unwrap(), b"theirs");
+        assert_eq!(
+            std::fs::read(destination.join("theirs")).unwrap(),
+            b"theirs"
+        );
     }
 
-    // A failed move takes its empty placeholder back, or the name stays taken.
+    // A taken name is refused for each kind of object: a file by the link, and a
+    // directory by the look before the rename, which an empty directory would pass.
     #[test]
-    fn failed_move_clears_placeholder() {
+    fn restore_refuses_taken() {
+        let root = tempfile::tempdir().unwrap();
+        let taken = root.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        let (directory, file) = (root.path().join("directory"), root.path().join("file"));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(&file, b"mine").unwrap();
+        for source in [&directory, &file] {
+            let error = super::restore_without_flag(CWD, source, CWD, &taken).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists,
+                "{source:?}"
+            );
+            assert!(source.symlink_metadata().is_ok());
+        }
+        assert_eq!(std::fs::read_dir(&taken).unwrap().count(), 0);
+    }
+
+    // A file gains the new name and loses the private one, keeping its inode. So
+    // does a symlink, which the move must not follow.
+    #[test]
+    fn restore_moves_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::write(&target, b"target").unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"mine").unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let directory = root.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        for source in [&file, &link, &directory] {
+            let inode = source.symlink_metadata().unwrap().ino();
+            let destination = source.with_extension("restored");
+            super::restore_without_flag(CWD, source, CWD, &destination).unwrap();
+            assert!(source.symlink_metadata().is_err(), "{source:?}");
+            assert_eq!(destination.symlink_metadata().unwrap().ino(), inode);
+        }
+        assert!(
+            root.path()
+                .join("link.restored")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+    }
+
+    // A directory restores by rename, keeping its inode, with no placeholder left
+    // behind when the source turns out to be gone.
+    #[test]
+    fn failed_restore_leaves_nothing() {
         let root = tempfile::tempdir().unwrap();
         let (source, destination) = (root.path().join("absent"), root.path().join("destination"));
-        let placeholder = placeholder_at(&destination);
-        let error = super::move_onto_placeholder(CWD, &source, CWD, &destination, &placeholder)
-            .unwrap_err();
+        let error = super::restore_without_flag(CWD, &source, CWD, &destination).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert!(!destination.exists());
-    }
-
-    // The placeholder was swapped for another empty directory: it is not ours to
-    // replace, and not ours to remove. The inode that was recorded is kept alive so
-    // the swapped-in directory cannot reuse its number.
-    #[test]
-    fn swapped_placeholder_stays() {
-        let root = tempfile::tempdir().unwrap();
-        let (source, destination) = (root.path().join("source"), root.path().join("destination"));
-        std::fs::create_dir(&source).unwrap();
-        let placeholder = placeholder_at(&destination);
-        std::fs::rename(&destination, root.path().join("kept")).unwrap();
-        std::fs::create_dir(&destination).unwrap();
-        let swapped = std::fs::metadata(&destination).unwrap().ino();
-        let error = super::move_onto_placeholder(CWD, &source, CWD, &destination, &placeholder)
-            .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-        assert!(source.is_dir());
-        assert_eq!(std::fs::metadata(&destination).unwrap().ino(), swapped);
     }
 
     // A private destination is looked at first, and the object is moved, not linked.

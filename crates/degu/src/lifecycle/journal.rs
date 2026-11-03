@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use degu_core::ecosystem::DetectCtx;
 use degu_core::finding::Finding;
-use degu_core::oplog::{ObjectIdentity, OpAction, OpOutcome, OpRecord};
+use degu_core::oplog::{ObjectHandle, ObjectIdentity, OpAction, OpOutcome, OpRecord};
 
 const OPS_LOG_PATH: &str = "degu/ops.jsonl";
 const OPS_LOG_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -43,7 +43,13 @@ impl OperationLog {
     }
 
     pub(super) fn read(&self) -> Result<Vec<OpRecord>> {
-        read_records(&self.path)
+        read_records(&self.path, LineFailure::Skip)
+    }
+
+    /// For a decision that authorizes something: a line that cannot be read could
+    /// be the one that says otherwise, so it fails the read instead of being skipped.
+    pub(super) fn read_strict(&self) -> Result<Vec<OpRecord>> {
+        read_records(&self.path, LineFailure::Refuse)
     }
 }
 
@@ -68,6 +74,8 @@ pub(super) struct TrashRecord<'a> {
     pub(super) expected_identity: Option<ObjectIdentity>,
     pub(super) destination_parent: Option<ObjectIdentity>,
     pub(super) moved_by_path: bool,
+    pub(super) object_handle: Option<ObjectHandle>,
+    pub(super) parent_handle: Option<ObjectHandle>,
     pub(super) outcome: OpOutcome,
 }
 
@@ -83,6 +91,8 @@ pub(super) fn trash_record(request: TrashRecord<'_>) -> OpRecord {
         expected_identity: request.expected_identity,
         destination_parent: request.destination_parent,
         moved_by_path: request.moved_by_path,
+        object_handle: request.object_handle,
+        parent_handle: request.parent_handle,
         outcome: request.outcome,
     })
 }
@@ -106,6 +116,8 @@ pub(super) fn purge_record(request: PurgeRecord<'_>) -> OpRecord {
         expected_identity: None,
         destination_parent: None,
         moved_by_path: false,
+        object_handle: None,
+        parent_handle: None,
         outcome: request.outcome,
     })
 }
@@ -151,6 +163,8 @@ pub(super) fn verified_restore_record(request: VerifiedRestoreRecord<'_>) -> OpR
         expected_identity: None,
         destination_parent: None,
         moved_by_path: false,
+        object_handle: None,
+        parent_handle: None,
         outcome: request.outcome,
     })
 }
@@ -175,6 +189,8 @@ pub(super) fn restore_record(request: RestoreRecord<'_>) -> OpRecord {
         expected_identity: request.expected_identity,
         destination_parent: None,
         moved_by_path: request.target.moved_by_path,
+        object_handle: request.target.object_handle.clone(),
+        parent_handle: None,
         outcome: request.outcome,
     })
 }
@@ -190,6 +206,8 @@ struct RecordFields {
     expected_identity: Option<ObjectIdentity>,
     destination_parent: Option<ObjectIdentity>,
     moved_by_path: bool,
+    object_handle: Option<ObjectHandle>,
+    parent_handle: Option<ObjectHandle>,
     outcome: OpOutcome,
 }
 
@@ -207,17 +225,30 @@ fn stamped_record(fields: RecordFields) -> OpRecord {
         expected_identity: fields.expected_identity,
         destination_parent: fields.destination_parent,
         moved_by_path: fields.moved_by_path,
+        object_handle: fields.object_handle,
+        parent_handle: fields.parent_handle,
         outcome: fields.outcome,
     }
 }
 
-fn read_records(log_path: &Path) -> Result<Vec<OpRecord>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineFailure {
+    Skip,
+    Refuse,
+}
+
+fn read_records(log_path: &Path, on_failure: LineFailure) -> Result<Vec<OpRecord>> {
     let mut records = Vec::new();
     let limits = super::records::StateReadLimits::new(OPS_LOG_MAX_BYTES, OPS_RECORD_MAX_BYTES);
     super::records::visit_bounded_state_lines(log_path, limits, |line_no, line| {
         let line = match std::str::from_utf8(line) {
             Ok(line) => line,
             Err(_) => {
+                anyhow::ensure!(
+                    on_failure == LineFailure::Skip,
+                    "operation log line {line_no} of {} is not UTF-8",
+                    log_path.display()
+                );
                 tracing::warn!(
                     target: "degu",
                     path = %log_path.display(),
@@ -229,13 +260,20 @@ fn read_records(log_path: &Path) -> Result<Vec<OpRecord>> {
         };
         match serde_json::from_str::<OpRecord>(line) {
             Ok(record) => records.push(record),
-            Err(error) => tracing::warn!(
-                target: "degu",
-                path = %log_path.display(),
-                line = line_no,
-                %error,
-                "skipping corrupt operation log line"
-            ),
+            Err(error) => {
+                anyhow::ensure!(
+                    on_failure == LineFailure::Skip,
+                    "operation log line {line_no} of {} is corrupt: {error}",
+                    log_path.display()
+                );
+                tracing::warn!(
+                    target: "degu",
+                    path = %log_path.display(),
+                    line = line_no,
+                    %error,
+                    "skipping corrupt operation log line"
+                );
+            }
         }
         Ok(())
     })?;

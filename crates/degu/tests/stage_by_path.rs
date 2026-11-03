@@ -13,9 +13,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const CLAIMS: &str = "DEGU_INTEGRATION_TEST_RENAME_CLAIMS";
+const CLAIMS: &str = "DEGU_INTEGRATION_TEST_NO_RENAME_FLAG";
 const NO_ANCHOR: &str = "DEGU_INTEGRATION_TEST_NO_ANCHOR";
 const CANNOT_SEAL: &str = "DEGU_INTEGRATION_TEST_CANNOT_SEAL";
+const FILE_HANDLES: &str = "DEGU_INTEGRATION_TEST_FILE_HANDLES";
 
 /// The legacy lifecycle under the integration anchor, with the fallback forced.
 fn degu(home: &Path, state: &Path, args: &[&str]) -> Output {
@@ -128,6 +129,7 @@ impl Anchorless {
             .env("LOGNAME", support::isolated_config_home())
             .env(NO_ANCHOR, "1")
             .env(CLAIMS, "1")
+            .env(FILE_HANDLES, "1")
             .args(args)
             .output()
             .unwrap()
@@ -154,22 +156,83 @@ impl Anchorless {
         self.state.path().join("degu/trash/0001-pip")
     }
 
+    /// A cross-mount root this account has registered, as a clean would have left it.
+    fn register_root(&self) -> PathBuf {
+        let root = std::fs::canonicalize(self.home.path())
+            .unwrap()
+            .join(".degu-trash");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let degu = self.state.path().join("degu");
+        std::fs::create_dir_all(&degu).unwrap();
+        std::fs::write(
+            degu.join("trashroots"),
+            format!("{}\n", serde_json::to_string(&root).unwrap()),
+        )
+        .unwrap();
+        root
+    }
+
     fn ops(&self) -> PathBuf {
         self.state.path().join("degu/ops.jsonl")
     }
 
     /// Rewrite every op log line through `edit`, as another environment might have.
     fn edit_ops(&self, edit: impl Fn(&mut serde_json::Value)) {
-        let text = std::fs::read_to_string(self.ops()).unwrap();
-        let mut lines = String::new();
-        for line in text.lines() {
-            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
-            edit(&mut record);
-            lines.push_str(&record.to_string());
-            lines.push('\n');
-        }
-        std::fs::write(self.ops(), lines).unwrap();
+        edit_log(&self.ops(), edit);
     }
+
+    /// Whether this filesystem gave the last entry a handle. Overlay does not, and
+    /// what follows from having one cannot be shown there.
+    fn has_handles(&self) -> bool {
+        last_handle(&self.ops()).is_some()
+    }
+
+    /// Mutations are refused, for the reason given, and the object stays.
+    fn stranded(&self, object: &Path, reason: &str) {
+        self.refused(&["clean", "--only", "pip", "--yes"], reason);
+        self.refused(&["undo"], reason);
+        self.refused(&["trash", "purge", "--yes"], reason);
+        let doctor = self.run(&["doctor", "--json"]);
+        assert!(!doctor.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+        assert_eq!(report["status"], "recovery_required", "{report:#}");
+        assert!(
+            object.symlink_metadata().is_ok(),
+            "{object:?} must stay where it is"
+        );
+    }
+}
+
+fn edit_log(log: &Path, edit: impl Fn(&mut serde_json::Value)) {
+    let text = std::fs::read_to_string(log).unwrap();
+    let mut lines = String::new();
+    for line in text.lines() {
+        let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+        edit(&mut record);
+        lines.push_str(&record.to_string());
+        lines.push('\n');
+    }
+    std::fs::write(log, lines).unwrap();
+}
+
+fn last_handle(log: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(log).unwrap();
+    let last: serde_json::Value = serde_json::from_str(text.lines().last()?).unwrap();
+    last.get("object_handle").cloned()
+}
+
+/// What a reused inode number looks like to a log: the identity it recorded still
+/// reads back, and the handle does not.
+fn forge_handle(record: &mut serde_json::Value) {
+    if record["object_handle"].is_object() {
+        record["object_handle"]["hex"] = "00".into();
+    }
+}
+
+/// Make every record in the log older than the seven days expiry waits for.
+fn age_records(record: &mut serde_json::Value) {
+    record["ts"] = "2020-01-01T00:00:00Z".into();
 }
 
 #[test]
@@ -220,6 +283,9 @@ fn late_write_still_restores() {
     let account = Anchorless::new();
     let cache = make_cache(account.home.path(), "pip");
     account.ok(&["clean", "--only", "pip", "--yes"]);
+    if !account.has_handles() {
+        return;
+    }
     std::fs::write(account.staged().join("late"), b"written after the move").unwrap();
 
     account.ok(&["undo"]);
@@ -236,6 +302,9 @@ fn other_device_still_restores() {
     let account = Anchorless::new();
     let cache = make_cache(account.home.path(), "pip");
     account.ok(&["clean", "--only", "pip", "--yes"]);
+    if !account.has_handles() {
+        return;
+    }
     account.edit_ops(|record| {
         for field in ["expected_identity", "destination_parent"] {
             if record[field].is_object() {
@@ -258,9 +327,130 @@ fn replaced_entry_stays_refused() {
     std::fs::rename(account.staged(), account.state.path().join("moved-aside")).unwrap();
     std::fs::create_dir(account.staged()).unwrap();
 
-    let output = account.run(&["undo"]);
-    assert!(!output.status.success());
+    account.stranded(&account.staged(), "not shown by this account's log");
     assert!(!cache.exists());
+}
+
+/// A handle is what tells an object from one that took over its inode number. With
+/// the inode the same and the handle not, the log vouches for nothing.
+#[test]
+fn reused_inode_strands_account() {
+    let account = Anchorless::new();
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    if !account.has_handles() {
+        return;
+    }
+    account.edit_ops(forge_handle);
+
+    account.stranded(&account.staged(), "not shown by this account's log");
+    assert!(!cache.exists());
+}
+
+/// An object the log says nothing about may be sealed, and the absence of a sealed
+/// record is not evidence: its projection may be what went missing.
+#[test]
+fn unrecorded_object_strands_account() {
+    let account = Anchorless::new();
+    make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    account.ok(&["undo"]);
+    let unrecorded = account.state.path().join("degu/trash/0009-other");
+    std::fs::create_dir(&unrecorded).unwrap();
+
+    account.stranded(&unrecorded, "not shown by this account's log");
+}
+
+/// With no log at all, nothing in the trash has been shown to be anything.
+#[test]
+fn missing_log_strands_account() {
+    let account = Anchorless::new();
+    make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    std::fs::rename(account.ops(), account.state.path().join("ops-aside")).unwrap();
+
+    account.stranded(&account.staged(), "not shown by this account's log");
+}
+
+/// A line that cannot be read may be the one that says otherwise, so reading on past
+/// it, which is fine for a report, is not good enough to authorize a mutation.
+#[test]
+fn corrupt_line_strands_account() {
+    for garbage in [&b"{\"not\": \"a record\"}\n"[..], &b"\xff\xfe\n"[..]] {
+        let account = Anchorless::new();
+        make_cache(account.home.path(), "pip");
+        account.ok(&["clean", "--only", "pip", "--yes"]);
+        let mut log = std::fs::read(account.ops()).unwrap();
+        log.extend_from_slice(garbage);
+        std::fs::write(account.ops(), log).unwrap();
+
+        account.stranded(&account.staged(), "could not be read to rule out");
+    }
+}
+
+/// With nothing in the trash there is nothing to prove, and a torn line from an old
+/// crash does not take the account away.
+#[test]
+fn corrupt_line_leaves_empty_trash() {
+    let account = Anchorless::new();
+    let cache = make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    account.ok(&["undo"]);
+    let mut log = std::fs::read(account.ops()).unwrap();
+    log.extend_from_slice(b"{\"torn\"\n");
+    std::fs::write(account.ops(), log).unwrap();
+
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    assert!(!cache.exists());
+}
+
+/// A line saying the last entry of this name was restored says nothing about an
+/// object that has that name now.
+#[test]
+fn restored_line_proves_nothing() {
+    let account = Anchorless::new();
+    make_cache(account.home.path(), "pip");
+    account.ok(&["clean", "--only", "pip", "--yes"]);
+    account.ok(&["undo"]);
+    std::fs::create_dir(account.staged()).unwrap();
+
+    account.stranded(&account.staged(), "not shown by this account's log");
+}
+
+/// A root registered under this state directory counts: its objects are listed and
+/// need the same evidence, and one this log knows nothing of is refused.
+#[test]
+fn registered_root_needs_evidence() {
+    let account = Anchorless::new();
+    make_cache(account.home.path(), "pip");
+    let root = account.register_root();
+    let other = root.join("0001-from-elsewhere");
+    std::fs::create_dir(&other).unwrap();
+
+    account.stranded(&other, "not shown by this account's log");
+}
+
+/// A session under another state directory shares no mutation lock with this one,
+/// so it is the lock beside the shared root that keeps them apart.
+#[test]
+fn held_root_lock_refuses() {
+    let account = Anchorless::new();
+    make_cache(account.home.path(), "pip");
+    let root = account.register_root();
+    let lock = account.home.path().join(".degu-trash.lock");
+    let other_session = std::fs::File::create(&lock).unwrap();
+    other_session.try_lock().unwrap();
+    for args in [
+        &["clean", "--only", "pip", "--yes"][..],
+        &["undo"][..],
+        &["trash", "purge", "--yes"][..],
+    ] {
+        account.refused(args, "holds the lock on trash root");
+    }
+    assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+
+    drop(other_session);
+    account.ok(&["clean", "--only", "pip", "--yes"]);
 }
 
 /// An older record has no marker, so it stays held to the exact identity.
@@ -322,13 +512,7 @@ fn unmarked_entry_strands_account() {
         record.as_object_mut().unwrap().remove("moved_by_path");
     });
 
-    account.refused(&["undo"], "not staged by path");
-    account.refused(&["trash", "purge", "--yes"], "not staged by path");
-    let doctor = account.run(&["doctor", "--json"]);
-    assert!(!doctor.status.success());
-    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
-    assert_eq!(report["status"], "recovery_required", "{report:#}");
-    assert!(account.staged().is_dir());
+    account.stranded(&account.staged(), "not shown by this account's log");
     assert!(!cache.exists());
 }
 
@@ -435,7 +619,21 @@ impl Mixed {
     }
 
     fn run(&self, by_path: &Path, args: &[&str]) -> serde_json::Value {
-        let output = Command::new(assert_cmd::cargo::cargo_bin("degu"))
+        let output = self.output(by_path, args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn undo_output(&self, by_path: &Path) -> Output {
+        self.output(by_path, &["undo"])
+    }
+
+    fn output(&self, by_path: &Path, args: &[&str]) -> Output {
+        Command::new(assert_cmd::cargo::cargo_bin("degu"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.home.path())
@@ -444,16 +642,15 @@ impl Mixed {
             .env("LOGNAME", support::isolated_config_home())
             .env("DEGU_INTEGRATION_TEST_ANCHOR", &self.anchor)
             .env(CANNOT_SEAL, by_path)
+            .env(FILE_HANDLES, "1")
             .args(args)
             .arg("--json")
             .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
+            .unwrap()
+    }
+
+    fn ops(&self) -> PathBuf {
+        self.state.path().join("degu/ops.jsonl")
     }
 
     fn undo(&self, by_path: &Path) -> Vec<String> {
@@ -502,7 +699,6 @@ fn undo_takes_newest_group() {
     let by_path = account.seed("go-build");
     let sealed = account.seed("pip");
     account.clean(&by_path, &["pip"], &[(&sealed, "seal_wal")]);
-    std::thread::sleep(std::time::Duration::from_millis(5));
     account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
 
     account.undo(&by_path);
@@ -515,6 +711,136 @@ fn undo_takes_newest_group() {
     assert!(sealed.exists());
 }
 
+/// Which came last is what the log says, under the lock. The ids carry each node's
+/// clock, and this one ran behind the node that staged first.
+#[test]
+fn slow_clock_stays_newest() {
+    let Some(account) = Mixed::new() else {
+        return;
+    };
+    let by_path = account.seed("go-build");
+    let sealed = account.seed("pip");
+    account.clean(&by_path, &["pip"], &[(&sealed, "seal_wal")]);
+    account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
+    edit_log(&account.ops(), |record| {
+        let group = record["reclamation_id"].as_str().unwrap_or_default();
+        if group.ends_with("-path") {
+            record["reclamation_id"] = "1-1-path".into();
+        }
+    });
+
+    account.undo(&by_path);
+    assert!(by_path.exists(), "the group staged last comes first");
+    assert!(!sealed.exists());
+}
+
+/// With the anchor there, the gate that strands an anchorless account does not run,
+/// and the comparison itself has to hold: same inode, other handle, not the object.
+/// So undo will not restore it, and expiry will not delete it.
+#[test]
+fn reused_inode_stays_put() {
+    let Some(account) = Mixed::new() else {
+        return;
+    };
+    let by_path = account.seed("go-build");
+    account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
+    if last_handle(&account.ops()).is_none() {
+        return;
+    }
+    edit_log(&account.ops(), forge_handle);
+    let entry = staged_entry(&account.ops());
+
+    let refused = account.undo_output(&by_path);
+    assert!(!by_path.exists(), "{refused:?}");
+    assert!(entry.exists());
+
+    edit_log(&account.ops(), age_records);
+    let pip = account.seed("pip");
+    account.clean(&by_path, &["pip"], &[(&pip, "seal_wal")]);
+    assert!(
+        entry.exists(),
+        "expiry deleted an object it could not identify"
+    );
+}
+
+/// The same aged entry with its own handle does expire, so the test above shows the
+/// comparison and not an expiry that never ran.
+#[test]
+fn matching_handle_expires() {
+    let Some(account) = Mixed::new() else {
+        return;
+    };
+    let by_path = account.seed("go-build");
+    account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
+    if last_handle(&account.ops()).is_none() {
+        return;
+    }
+    let entry = staged_entry(&account.ops());
+    edit_log(&account.ops(), age_records);
+    let pip = account.seed("pip");
+    account.clean(&by_path, &["pip"], &[(&pip, "seal_wal")]);
+    assert!(!entry.exists());
+}
+
+/// The same with no rewriting: the object is gone, a new one has its inode number,
+/// and the handle is what tells them apart. Only a filesystem that hands numbers back
+/// can show this, and ext4 does. Anything else leaves it to the rewritten record.
+#[cfg(target_os = "linux")]
+#[test]
+fn inode_really_returns() {
+    let Some(account) = Mixed::new() else {
+        return;
+    };
+    let by_path = account.seed("go-build");
+    account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
+    if last_handle(&account.ops()).is_none() {
+        return;
+    }
+    let entry = staged_entry(&account.ops());
+    if !take_over_inode(&entry, account.state.path()) {
+        return;
+    }
+    std::fs::write(entry.join("successor"), b"not what was staged").unwrap();
+
+    let refused = account.undo_output(&by_path);
+    assert!(!by_path.exists(), "{refused:?}");
+
+    edit_log(&account.ops(), age_records);
+    let pip = account.seed("pip");
+    account.clean(&by_path, &["pip"], &[(&pip, "seal_wal")]);
+    assert_eq!(
+        std::fs::read(entry.join("successor")).unwrap(),
+        b"not what was staged"
+    );
+}
+
+/// Replaces `entry` with a new directory holding the same inode number, if this
+/// filesystem will hand it back. The other numbers tried go somewhere out of the way.
+#[cfg(target_os = "linux")]
+fn take_over_inode(entry: &Path, aside: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let inode = entry.symlink_metadata().unwrap().ino();
+    // The point of the fixture: the staged object has to really be gone.
+    #[allow(clippy::disallowed_methods)]
+    std::fs::remove_dir_all(entry).unwrap();
+    let trial = entry.with_file_name("trial");
+    for attempt in 0..4096 {
+        std::fs::create_dir(&trial).unwrap();
+        if trial.symlink_metadata().unwrap().ino() == inode {
+            std::fs::rename(&trial, entry).unwrap();
+            return true;
+        }
+        std::fs::rename(&trial, aside.join(format!("spacer-{attempt}"))).unwrap();
+    }
+    false
+}
+
+fn staged_entry(log: &Path) -> PathBuf {
+    let text = std::fs::read_to_string(log).unwrap();
+    let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    PathBuf::from(last["trash_entry"].as_str().unwrap())
+}
+
 /// And the other way about: a newer sealed group still comes before an older group
 /// moved by path.
 #[test]
@@ -525,7 +851,6 @@ fn undo_takes_newest_sealed() {
     let by_path = account.seed("go-build");
     let sealed = account.seed("pip");
     account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
-    std::thread::sleep(std::time::Duration::from_millis(5));
     account.clean(&by_path, &["pip"], &[(&sealed, "seal_wal")]);
 
     account.undo(&by_path);
@@ -545,7 +870,6 @@ fn sealed_entry_leaves_path_entry() {
     let by_path = account.seed("go-build");
     let sealed = account.seed("pip");
     account.clean(&by_path, &["go-build"], &[(&by_path, "operation_log")]);
-    std::thread::sleep(std::time::Duration::from_millis(5));
     account.clean(&by_path, &["pip"], &[(&sealed, "seal_wal")]);
 
     let report = account.run(&by_path, &["trash", "list"]);

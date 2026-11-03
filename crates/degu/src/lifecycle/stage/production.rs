@@ -346,7 +346,7 @@ pub(super) fn execute(
     // stricter and rejects deferred results in batch_preflight above. The core
     // repeats assessment under execution authority to detect races, but known
     // failures cannot create trash, claim, or WAL state.
-    let trash_root = match super::prepare_trash_root(run.ctx, finding.path()) {
+    let trash_root = match super::prepare_trash_root(run.ctx, finding.path(), false) {
         Ok(root) => root,
         Err(reason) => return failed(finding, reason, false),
     };
@@ -635,6 +635,8 @@ fn execute_reserved(
         expected_identity: Some(current_identity),
         destination_parent: Some(restore_parent),
         moved_by_path: false,
+        object_handle: None,
+        parent_handle: None,
         outcome: OpOutcome::Ok,
     });
     let jsonl_projection_failure = run.log.append(&record).err().map(|error| error.to_string());

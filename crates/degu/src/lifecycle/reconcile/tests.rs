@@ -29,6 +29,8 @@ fn op_record_for_test(spec: RecordSpec<'_>) -> OpRecord {
         expected_identity: None,
         destination_parent: None,
         moved_by_path: false,
+        object_handle: None,
+        parent_handle: None,
         outcome: spec.outcome,
     }
 }
@@ -293,8 +295,10 @@ fn reused_entry_name_supersedes_an_older_pending_restore() {
     assert!(state.ambiguous_restores.is_empty());
 }
 
+/// The device a node numbers for itself, and a ctime a late write moved, say nothing
+/// about an object that carries the recorded handle. Without one they still decide.
 #[test]
-fn by_path_compares_observed() {
+fn by_path_compares_handle() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");
     let entry = dir.path().join("entry");
@@ -318,11 +322,20 @@ fn by_path_compares_observed() {
     record.moved_by_path = true;
     assert_eq!(
         reconcile_pending_record(&record, &entry),
+        PendingState::AmbiguousIdentity,
+        "a marker with no handle compares as it stands"
+    );
+    let Some(handle) = degu_core::oplog::ObjectHandle::capture(&entry) else {
+        return;
+    };
+    record.object_handle = Some(handle.clone());
+    assert_eq!(
+        reconcile_pending_record(&record, &entry),
         PendingState::Moved
     );
-    record.expected_identity = Some(ObjectIdentity {
-        inode: actual.inode.wrapping_add(1),
-        ..recorded
+    record.object_handle = Some(degu_core::oplog::ObjectHandle {
+        hex: "00".into(),
+        ..handle
     });
     assert_eq!(
         reconcile_pending_record(&record, &entry),

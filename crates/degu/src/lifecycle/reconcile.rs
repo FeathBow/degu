@@ -218,32 +218,40 @@ struct TrashVisit<'a> {
 }
 
 pub(crate) fn reconcile_pending_record(record: &OpRecord, entry: &Path) -> PendingState {
-    let (source, destination) = (identity_probe(&record.path), identity_probe(entry));
-    reconcile_pending_move(
-        source,
-        destination,
-        comparable_expected(record, [source, destination]),
-    )
+    reconcile_pending(record, &record.path, entry)
+}
+
+fn reconcile_pending(record: &OpRecord, source: &Path, destination: &Path) -> PendingState {
+    let (source_probe, destination_probe) = (identity_probe(source), identity_probe(destination));
+    let expected = comparable_expected(
+        record,
+        [(source_probe, source), (destination_probe, destination)],
+    );
+    reconcile_pending_move(source_probe, destination_probe, expected)
 }
 
 /// What a pending record can be compared against on this node. An entry moved by
-/// path is identified by kind and inode, so its device and ctime are read as
-/// whatever is observed now: another client numbers its devices for itself, and a
-/// job still writing moves the ctime. A different inode still fails the comparison.
-fn comparable_expected(record: &OpRecord, probes: [PendingProbe; 2]) -> Option<ObjectIdentity> {
+/// path with a handle is identified by that handle: when the object found carries
+/// it, its device and ctime are whatever they read now, since another client numbers
+/// devices for itself and a job still writing moves the ctime. When it does not,
+/// nothing can match. A record with no handle is compared as it stands.
+fn comparable_expected(
+    record: &OpRecord,
+    probes: [(PendingProbe, &Path); 2],
+) -> Option<ObjectIdentity> {
     let expected = record.expected_identity?;
-    if !record.moved_by_path {
+    if !record.moved_by_path || record.object_handle.is_none() {
         return Some(expected);
     }
-    let observed = probes.into_iter().find_map(|probe| match probe {
-        PendingProbe::Present(identity) => Some(identity),
+    let Some((observed, path)) = probes.into_iter().find_map(|(probe, path)| match probe {
+        PendingProbe::Present(identity) => Some((identity, path)),
         _ => None,
-    });
-    Some(observed.map_or(expected, |observed| ObjectIdentity {
-        kind: expected.kind,
-        inode: expected.inode,
-        ..observed
-    }))
+    }) else {
+        return Some(expected);
+    };
+    record
+        .pending_identifies(&observed, path)
+        .then_some(observed)
 }
 
 fn identity_probe(path: &Path) -> PendingProbe {
@@ -265,18 +273,13 @@ pub(crate) fn recorded_entry_state(record: &OpRecord, entry: &Path) -> RecordedE
     match ObjectIdentity::capture(entry) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => RecordedEntryState::Missing,
         Err(_) => RecordedEntryState::Ambiguous,
-        Ok(actual) if record.identifies(&actual) => RecordedEntryState::Match,
+        Ok(actual) if record.identifies(&actual, entry) => RecordedEntryState::Match,
         Ok(_) => RecordedEntryState::Ambiguous,
     }
 }
 
 fn reconcile_pending_restore(record: &OpRecord, entry: &Path) -> PendingState {
-    let (source, destination) = (identity_probe(entry), identity_probe(&record.path));
-    reconcile_pending_move(
-        source,
-        destination,
-        comparable_expected(record, [source, destination]),
-    )
+    reconcile_pending(record, entry, &record.path)
 }
 
 pub(crate) fn probe_exists_no_follow(path: &Path) -> bool {

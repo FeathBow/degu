@@ -142,7 +142,7 @@ impl DoctorReport {
         Self {
             status: ReadinessStatus::PathBased,
             reason: Some(
-                "this account's home is on a filesystem outside ext4, XFS and APFS, so clean stages by path instead of sealing; undo restores from the operation log and no setup is needed",
+                "the path to this account's anchor crosses a filesystem outside ext4, XFS and APFS, so clean stages by path instead of sealing; undo restores from the operation log and no setup is needed",
             ),
             remediation: None,
             ..Self::failed(error)
@@ -362,7 +362,7 @@ fn uncertain_selection() -> FailureClassification {
     )
 }
 
-const STRANDED_REASON: &str = "this account's filesystems cannot hold an anchor, but a sealed store or an entry that was not staged by path is visible, so nothing can authenticate it";
+const STRANDED_REASON: &str = "this account's filesystems cannot hold an anchor, but a sealed store is visible or something in the trash cannot be shown to have been staged by path, so nothing can authenticate it";
 const STRANDED_REMEDIATION: &str = "stop mutation and inspect the store and the trash; check whether another environment holds this account's anchor";
 
 fn classify_error(error: &StoreActivationError) -> FailureClassification {

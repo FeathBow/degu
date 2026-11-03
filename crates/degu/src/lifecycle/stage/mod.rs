@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use super::EntryIdentity;
 use super::claims::prepare_claims_dir;
 use super::journal::OperationLog;
+use super::storage::AccountRoute;
 use super::storage::{
     ensure_managed_trash_root, is_state_trash_root, register_trash_root, resolve_trash_dir,
 };
@@ -44,6 +45,8 @@ pub(crate) fn execute_clean(
             reclamation_id.clone()
         },
         session_by_path: sealed_staging.is_none() && !super::integration_test_legacy_clean(),
+        session_anchorless: sealed_staging.is_none()
+            && matches!(super::storage::account_route(ctx), AccountRoute::Anchorless),
         purge,
         recheck,
     };
@@ -131,6 +134,7 @@ struct CleanRun<'a> {
     log: OperationLog,
     reclamation_id: String,
     session_by_path: bool,
+    session_anchorless: bool,
     purge: bool,
     recheck: &'a dyn Fn(&Finding) -> Result<(), String>,
 }
@@ -142,7 +146,7 @@ fn execute_finding(
 ) -> CleanExecution {
     let span = tracing::info_span!(target: "degu", "clean", path = %finding.path().display());
     let _guard = span.enter();
-    let trash_root = match prepare_trash_root(run.ctx, finding.path()) {
+    let trash_root = match prepare_trash_root(run.ctx, finding.path(), run.session_anchorless) {
         Ok(root) => root,
         Err(reason) => return record_failure(run, finding, reason),
     };
@@ -170,7 +174,7 @@ fn execute_finding(
     item
 }
 
-fn prepare_trash_root(ctx: &DetectCtx, path: &Path) -> Result<PathBuf, String> {
+fn prepare_trash_root(ctx: &DetectCtx, path: &Path, anchorless: bool) -> Result<PathBuf, String> {
     let trash_root = resolve_trash_dir(ctx, path)?;
     let cross_device = !is_state_trash_root(ctx, &trash_root);
     let expected_name = if cross_device { ".degu-trash" } else { "trash" };
@@ -178,6 +182,10 @@ fn prepare_trash_root(ctx: &DetectCtx, path: &Path) -> Result<PathBuf, String> {
         ensure_managed_trash_root(&trash_root, expected_name).map_err(|error| error.to_string())?;
     prepare_claims_dir(&trash_root).map_err(|error| error.to_string())?;
     if cross_device {
+        super::storage::hold_trash_root_lock(&trash_root).map_err(|error| format!("{error:#}"))?;
+        if anchorless && let Some(refusal) = super::storage::unproven_new_root(ctx, &trash_root) {
+            return Err(refusal);
+        }
         register_trash_root(&ctx.xdg_state(), &trash_root).map_err(|err| {
             format!(
                 "failed to register trash root {}: {err}",

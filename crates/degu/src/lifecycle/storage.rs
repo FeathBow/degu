@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use degu_core::ecosystem::DetectCtx;
 use degu_core::finding::Finding;
 use degu_core::safety::Guard;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -195,40 +195,119 @@ pub(crate) fn account_route(ctx: &DetectCtx) -> AccountRoute {
             "a sealed-staging store exists at {}, but no anchor can exist on this account's filesystems, so nothing can authenticate it",
             store.display()
         )),
-        SessionRoute::ByPathAnchorless => match staged_without_marker(ctx) {
+        SessionRoute::ByPathAnchorless => match unproven_trash_object(ctx) {
             Some(refusal) => AccountRoute::Stranded(refusal),
             None => AccountRoute::Anchorless,
         },
     }
 }
 
-/// Something in the trash this account's log does not say was moved by path. It may
-/// be sealed, and with no anchor there is no authority to say otherwise. A log that
-/// cannot be read cannot rule that out either.
-fn staged_without_marker(ctx: &DetectCtx) -> Option<String> {
-    let records = match super::journal::OperationLog::new(ctx).read() {
+/// The first object in the trash this account cannot show was moved by path.
+///
+/// With no anchor there is no authority to say what is sealed, and a projection of
+/// the WAL that is missing or torn would look exactly like one that names nothing.
+/// So the absence of a sealed record proves nothing, and each object has to prove
+/// the opposite: an active by-path record naming it, whose identity it carries. A
+/// log that cannot be read in full cannot do that, and neither can an old line about
+/// a name since reused, which is why this reads each entry's last record only.
+///
+/// A trash with nothing in it has nothing to prove, so the log is not asked. Purge
+/// claims are not objects here: only a session that already passed this makes them.
+fn unproven_trash_object(ctx: &DetectCtx) -> Option<String> {
+    match trash_roots(ctx).and_then(|roots| listed_objects(&roots)) {
+        Ok(objects) => first_unproven(ctx, objects),
+        Err(error) => Some(unreadable_trash(&error)),
+    }
+}
+
+/// The same question of a cross-mount root a clean is about to start using. The
+/// session's gate listed the roots this state directory knows of, and this is not
+/// one: another state directory may have staged there, or this one's registry may be
+/// what got lost. What is in it has to prove itself before anything joins it, since
+/// after that this account's own entries are stuck behind it too.
+pub(crate) fn unproven_new_root(ctx: &DetectCtx, root: &Path) -> Option<String> {
+    let registered = match read_registered_trash_roots(&trashroots_registry(ctx)) {
+        Ok(registered) => registered,
+        Err(error) => return Some(unreadable_trash(&error)),
+    };
+    if registered.iter().any(|known| known == root) {
+        return None;
+    }
+    match listed_objects(std::slice::from_ref(&root.to_path_buf())) {
+        Ok(objects) => first_unproven(ctx, objects),
+        Err(error) => Some(unreadable_trash(&error)),
+    }
+}
+
+fn unreadable_trash(error: &anyhow::Error) -> String {
+    format!("the trash could not be read to rule out sealed entries: {error:#}")
+}
+
+fn first_unproven(ctx: &DetectCtx, objects: Vec<PathBuf>) -> Option<String> {
+    if objects.is_empty() {
+        return None;
+    }
+    let records = match super::journal::OperationLog::new(ctx).read_strict() {
         Ok(records) => records,
         Err(error) => {
             return Some(format!(
-                "the operation log could not be read to rule out sealed entries: {error}"
+                "the operation log could not be read to rule out sealed entries: {error:#}"
             ));
         }
     };
-    // Only what each entry's last record says: a name is reused once its entry has
-    // been restored or purged, and an old line about it says nothing about now.
-    super::reconcile::active_trash_state(&records)
+    let active = super::reconcile::active_trash_state(&records);
+    let mut canonical_parents = HashMap::new();
+    let by_entry = active
         .indices
-        .into_iter()
-        .map(|index| &records[index])
-        .filter(|record| !record.moved_by_path)
-        .filter_map(|record| record.trash_entry.as_deref())
-        .find(|entry| super::reconcile::probe_exists_no_follow(entry))
-        .map(|entry| {
+        .iter()
+        .map(|&index| &records[index])
+        .filter_map(|record| {
+            let entry = record.trash_entry.as_deref()?;
+            Some((canonical_entry(entry, &mut canonical_parents), record))
+        })
+        .collect::<HashMap<_, _>>();
+    objects.into_iter().find_map(|object| {
+        let key = canonical_entry(&object, &mut canonical_parents);
+        let proven = by_entry
+            .get(&key)
+            .is_some_and(|record| proves_by_path(record, &object));
+        (!proven).then(|| {
             format!(
-                "{} was not staged by path and may be sealed, but no anchor can exist on this account's filesystems to authenticate it",
-                entry.display()
+                "{} is not shown by this account's log to have been staged by path, so it may be sealed, and no anchor can exist on this account's filesystems to authenticate it",
+                object.display()
             )
         })
+    })
+}
+
+fn listed_objects(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut objects = Vec::new();
+    for root in roots {
+        objects.extend(
+            super::trash::Trash::new(root.clone())
+                .entries_matching(|_, _| true)
+                .with_context(|| format!("failed to list trash in {}", root.display()))?,
+        );
+    }
+    Ok(objects)
+}
+
+fn proves_by_path(record: &degu_core::oplog::OpRecord, object: &Path) -> bool {
+    record.moved_by_path
+        && super::identity::EntryIdentity::capture(object)
+            .is_ok_and(|actual| record.authorizes(&actual.oplog_identity(), object))
+}
+
+/// The spelling a log line and a directory listing can both be compared in: one may
+/// have come through `/var` and the other through what it links to.
+fn canonical_entry(entry: &Path, parents: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
+    let (Some(parent), Some(name)) = (entry.parent(), entry.file_name()) else {
+        return entry.to_path_buf();
+    };
+    parents
+        .entry(parent.to_path_buf())
+        .or_insert_with(|| resolved(parent))
+        .join(name)
 }
 
 pub(crate) fn sealed_staging_store_path(ctx: &DetectCtx) -> PathBuf {
@@ -283,7 +362,7 @@ where
     if let degu_core::activation::MutationStoreActivation::UnsupportedNeverActivated(lease) =
         &activation
         && lease.holds_no_authority()
-        && let Some(refusal) = staged_without_marker(ctx)
+        && let Some(refusal) = unproven_trash_object(ctx)
     {
         anyhow::bail!("{refusal}");
     }
@@ -312,6 +391,105 @@ pub(crate) fn acquire_mutation_lock(ctx: &DetectCtx) -> Result<std::fs::File> {
             Err(err).with_context(|| format!("failed to lock mutation lock {}", path.display()))
         }
     }
+}
+
+/// Cross-mount trash roots this process has locked, until its session ends.
+static TRASH_ROOT_LOCKS: std::sync::Mutex<BTreeMap<PathBuf, std::fs::File>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Takes a lock beside a cross-mount trash root, for as long as this session lasts.
+///
+/// The mutation lock lives in the state directory, and two state directories can
+/// route to one `.degu-trash`: an `XDG_STATE_HOME` set per node, say, on a home they
+/// all share. What a session assumes of its trash needs a lock they all see. Beside
+/// the root rather than in it, where a listing would take it for an object.
+pub(crate) fn hold_trash_root_lock(root: &Path) -> Result<()> {
+    let mut held = TRASH_ROOT_LOCKS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("a previous trash root lock attempt panicked"))?;
+    if held.contains_key(root) {
+        return Ok(());
+    }
+    let path = trash_root_lock_path(root);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("failed to open trash root lock {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {
+            held.insert(root.to_path_buf(), file);
+            Ok(())
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Err(TrashRootBusy(root.to_path_buf()).into()),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("failed to lock trash root lock {}", path.display()))
+        }
+    }
+}
+
+/// Another session, possibly under another state directory, is working in this root.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "another degu operation holds the lock on trash root {}; retry when it finishes",
+    .0.display()
+)]
+struct TrashRootBusy(PathBuf);
+
+fn trash_root_lock_path(root: &Path) -> PathBuf {
+    let mut name = root.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Lets go of the trash root locks when a mutation session ends.
+pub(crate) struct TrashRootLocks(());
+
+#[cfg(test)]
+impl TrashRootLocks {
+    pub(crate) fn unlocked() -> Self {
+        Self(())
+    }
+}
+
+impl Drop for TrashRootLocks {
+    fn drop(&mut self) {
+        if let Ok(mut held) = TRASH_ROOT_LOCKS.lock() {
+            held.clear();
+        }
+    }
+}
+
+/// Locks every cross-mount root this account has registered, so that a session that
+/// only reads or restores there still excludes one working in it from elsewhere.
+///
+/// Only someone else holding a lock stops the session here. A root that cannot be
+/// locked for any other reason, because it is unmounted, read-only or on a filesystem
+/// with no `flock`, is left for the operation that needs it to report: staging there
+/// goes through [`hold_trash_root_lock`] again and refuses.
+pub(crate) fn lock_trash_roots(ctx: &DetectCtx) -> Result<TrashRootLocks> {
+    let locks = TrashRootLocks(());
+    let registered = read_registered_trash_roots(&trashroots_registry(ctx)).unwrap_or_default();
+    for root in registered {
+        if !root.is_dir() {
+            continue;
+        }
+        if let Err(error) = hold_trash_root_lock(&root) {
+            if error.is::<TrashRootBusy>() {
+                return Err(error);
+            }
+            tracing::debug!(
+                target: "degu",
+                root = %root.display(),
+                error = %format!("{error:#}"),
+                "trash root could not be locked at session start"
+            );
+        }
+    }
+    Ok(locks)
 }
 
 pub(crate) fn path_mount_id(path: &Path) -> std::result::Result<u64, String> {

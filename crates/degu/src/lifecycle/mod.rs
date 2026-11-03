@@ -97,6 +97,7 @@ impl Lifecycle {
 
     fn lock_with_forward_clean(self, forward_clean: bool) -> Result<MutationSession> {
         let mutation_lock = storage::acquire_mutation_lock(&self.ctx)?;
+        let trash_root_locks = storage::lock_trash_roots(&self.ctx)?;
         let (sealed_staging, unsupported_legacy_lease) =
             match storage::sealed_staging_store_for_mutation(&self.ctx)? {
                 MutationStoreActivation::Activated(activated) => {
@@ -140,6 +141,7 @@ impl Lifecycle {
         Ok(MutationSession {
             lifecycle: self,
             _mutation_lock: mutation_lock,
+            _trash_root_locks: trash_root_locks,
             sealed_staging,
             forward_clean,
             authority_purged: std::collections::HashSet::new(),
@@ -151,6 +153,7 @@ impl Lifecycle {
 pub(crate) struct MutationSession {
     lifecycle: Lifecycle,
     _mutation_lock: std::fs::File,
+    _trash_root_locks: storage::TrashRootLocks,
     // When activated, retains the exact WAL lease for the entire production
     // mutation session. `None` is allowed only for authenticated
     // UnsupportedNeverActivated. Direct purge keeps the lease for conflict

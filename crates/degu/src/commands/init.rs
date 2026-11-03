@@ -128,8 +128,8 @@ pub(crate) fn run(json: bool) -> Result<()> {
     )
 }
 
-/// A home on NFS, Lustre or similar cannot hold an anchor, and needs none: clean
-/// stages by path there. Saying so as success keeps `degu init` from reading as a
+/// With NFS, Lustre or similar on the path to the anchor, none can exist, and none
+/// is needed: clean stages by path. Saying so as success keeps `degu init` from reading as a
 /// failure the reader has to fix.
 fn print_no_setup_needed(json: bool) -> Result<()> {
     if json {
@@ -139,7 +139,7 @@ fn print_no_setup_needed(json: bool) -> Result<()> {
         )
     } else {
         crate::output::stdoutln!(
-            "No setup needed: this account's home is on a filesystem outside ext4, XFS and APFS, so clean stages by path instead of sealing. undo restores from the operation log."
+            "No setup needed: the path to this account's anchor crosses a filesystem outside ext4, XFS and APFS, so clean stages by path instead of sealing. undo restores from the operation log."
         )
     }
 }

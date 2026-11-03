@@ -54,6 +54,8 @@ fn trash_record(path: PathBuf, entry: PathBuf) -> OpRecord {
         expected_identity,
         destination_parent,
         moved_by_path: false,
+        object_handle: None,
+        parent_handle: None,
         outcome: OpOutcome::Ok,
     }
 }

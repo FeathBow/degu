@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 fn identity_for_test() -> ObjectIdentity {
     ObjectIdentity {
@@ -94,6 +95,8 @@ fn identified(moved_by_path: bool, expected: ObjectIdentity) -> OpRecord {
         expected_identity: Some(expected),
         destination_parent: None,
         moved_by_path,
+        object_handle: None,
+        parent_handle: None,
         outcome: OpOutcome::Ok,
     }
 }
@@ -106,38 +109,126 @@ const RECORDED: ObjectIdentity = ObjectIdentity {
     ctime_nanoseconds: 1,
 };
 
+/// With nothing to compare by, a marker buys nothing: this is overlay, or a record
+/// from before handles, and an inode alone could be a successor's.
 #[test]
-fn by_path_identifies_inode() {
-    let record = identified(true, RECORDED);
-    assert!(record.identifies(&RECORDED));
-    let rewritten = ObjectIdentity {
-        device: 8,
-        ctime_seconds: 200,
-        ..RECORDED
-    };
-    assert!(record.identifies(&rewritten));
-    assert!(!record.identifies(&ObjectIdentity {
-        inode: 43,
-        ..RECORDED
-    }));
-    assert!(!record.identifies(&ObjectIdentity {
-        kind: ObjectKind::File,
-        ..RECORDED
-    }));
+fn no_handle_identifies_exactly() {
+    let path = Path::new("/nonexistent");
+    for moved_by_path in [true, false] {
+        let record = identified(moved_by_path, RECORDED);
+        assert!(record.identifies(&RECORDED, path));
+        for changed in [
+            ObjectIdentity {
+                ctime_seconds: 200,
+                ..RECORDED
+            },
+            ObjectIdentity {
+                device: 8,
+                ..RECORDED
+            },
+            ObjectIdentity {
+                inode: 43,
+                ..RECORDED
+            },
+        ] {
+            assert!(!record.identifies(&changed, path), "{changed:?}");
+        }
+    }
+}
+
+/// A pending record's rename moves the ctime, and only that, either way.
+#[test]
+fn no_handle_pending_keeps_object() {
+    let path = Path::new("/nonexistent");
+    for moved_by_path in [true, false] {
+        let record = identified(moved_by_path, RECORDED);
+        assert!(record.pending_identifies(
+            &ObjectIdentity {
+                ctime_seconds: 200,
+                ..RECORDED
+            },
+            path
+        ));
+        assert!(!record.pending_identifies(
+            &ObjectIdentity {
+                inode: 43,
+                ..RECORDED
+            },
+            path
+        ));
+    }
 }
 
 #[test]
-fn unmarked_identifies_exactly() {
-    let record = identified(false, RECORDED);
-    assert!(record.identifies(&RECORDED));
-    assert!(!record.identifies(&ObjectIdentity {
-        ctime_seconds: 200,
-        ..RECORDED
-    }));
-    assert!(!record.identifies(&ObjectIdentity {
-        device: 8,
-        ..RECORDED
-    }));
+fn failed_record_authorizes_nothing() {
+    let path = Path::new("/nonexistent");
+    let mut record = identified(true, RECORDED);
+    assert!(record.authorizes(&RECORDED, path));
+    record.outcome = OpOutcome::Pending;
+    assert!(record.authorizes(&RECORDED, path));
+    record.outcome = OpOutcome::Failed {
+        reason: "no".into(),
+    };
+    assert!(!record.authorizes(&RECORDED, path));
+}
+
+/// A handle stands in for the rest of the identity, but only on a marked record: the
+/// same fields on a sealed record leave it exact. Nothing here depends on what this
+/// filesystem gives, since `/nonexistent` has no handle to match.
+#[test]
+fn handle_needs_marker() {
+    let path = Path::new("/nonexistent");
+    let forged = Some(ObjectHandle {
+        handle_type: 1,
+        hex: "00".into(),
+    });
+    let sealed = OpRecord {
+        object_handle: forged.clone(),
+        ..identified(false, RECORDED)
+    };
+    assert!(sealed.identifies(&RECORDED, path));
+    let by_path = OpRecord {
+        object_handle: forged,
+        ..identified(true, RECORDED)
+    };
+    assert!(!by_path.identifies(&RECORDED, path));
+    assert!(!by_path.pending_identifies(&RECORDED, path));
+}
+
+/// The promises the rule rests on. They were measured on NFSv4.2 and Lustre too, and
+/// a filesystem here with no handles has nothing to show.
+#[test]
+fn handle_survives_change() {
+    let root = tempfile::tempdir().unwrap();
+    let (first, second) = (root.path().join("first"), root.path().join("second"));
+    std::fs::create_dir(&first).unwrap();
+    let Some(before) = ObjectHandle::capture(&first) else {
+        return;
+    };
+    std::fs::write(first.join("child"), b"late").unwrap();
+    assert_eq!(ObjectHandle::capture(&first).as_ref(), Some(&before));
+    std::fs::rename(&first, &second).unwrap();
+    assert_eq!(ObjectHandle::capture(&second).as_ref(), Some(&before));
+    let opened = std::fs::File::open(&second).unwrap();
+    assert_eq!(ObjectHandle::of_fd(&opened).as_ref(), Some(&before));
+    std::fs::create_dir(&first).unwrap();
+    assert_ne!(ObjectHandle::capture(&first).as_ref(), Some(&before));
+    assert_eq!(ObjectHandle::capture(&root.path().join("absent")), None);
+}
+
+/// A final symlink is an object of its own, as it is to the rest of the identity.
+#[test]
+fn handle_stops_at_symlink() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let link = root.path().join("link");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let (Some(target), Some(link)) = (ObjectHandle::capture(&target), ObjectHandle::capture(&link))
+    else {
+        return;
+    };
+    assert_ne!(target, link);
 }
 
 // An older log has no marker, and a sealed or exact record must read as exact.

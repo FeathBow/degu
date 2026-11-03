@@ -60,6 +60,8 @@ fn op_record_for_test(record: TestRecord<'_>) -> OpRecord {
         expected_identity: None,
         destination_parent: None,
         moved_by_path: false,
+        object_handle: None,
+        parent_handle: None,
         outcome: record.outcome,
     }
 }

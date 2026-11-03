@@ -63,6 +63,7 @@ pub(crate) fn undo_group(
     });
     let log_group_first = wanted.is_none()
         && log_group_is_newer(
+            &records,
             legacy_selection
                 .as_ref()
                 .and_then(|selection| selection.reclamation_id.as_deref()),
@@ -92,14 +93,36 @@ pub(crate) fn undo_group(
     Ok(Some(report))
 }
 
-/// Compares the time a reclamation id starts with. An id this cannot read, or a tie,
-/// leaves the WAL's group first, which is the order undo has always taken.
-fn log_group_is_newer(log_group: Option<&str>, sealed_group: Option<&str>) -> bool {
-    let started = |id: &str| id.split('-').next()?.parse::<u64>().ok();
-    match (log_group.and_then(started), sealed_group.and_then(started)) {
-        (Some(log_group), Some(sealed_group)) => log_group > sealed_group,
-        _ => false,
+/// Whether the log group is one moved by path that staged after the sealed one. Both
+/// are in this log, in the order they happened under the mutation lock, which no
+/// node's clock can get wrong.
+///
+/// Only a group moved by path can go first: it has no other authority to wait for. A
+/// group the log merely names, with no such marker, must not hide the WAL's, and one
+/// that lacks a line in the log leaves the WAL's first, as does the other half of one
+/// clean: that pair restores sealed first, by rule.
+fn log_group_is_newer(
+    records: &[degu_core::oplog::OpRecord],
+    log_group: Option<&str>,
+    sealed_group: Option<&str>,
+) -> bool {
+    let (Some(log_group), Some(sealed_group)) = (log_group, sealed_group) else {
+        return false;
+    };
+    if log_group == sealed_group || log_group == format!("{sealed_group}-path") {
+        return false;
     }
+    let appended = |group: &str, by_path: bool| {
+        records.iter().rposition(|record| {
+            record.action == degu_core::oplog::OpAction::Trash
+                && record.reclamation_id.as_deref() == Some(group)
+                && (record.moved_by_path || !by_path)
+        })
+    };
+    matches!(
+        (appended(log_group, true), appended(sealed_group, false)),
+        (Some(log), Some(sealed)) if log > sealed
+    )
 }
 
 fn undo_group_verified(
@@ -397,16 +420,77 @@ fn trace_summary(report: &UndoReport, reclamation_label: &str) {
 
 #[cfg(test)]
 mod tests {
+    fn staged(group: &str) -> degu_core::oplog::OpRecord {
+        let moved_by_path = group.ends_with("-path");
+        degu_core::oplog::OpRecord {
+            ts: String::new(),
+            tool_version: String::new(),
+            command: "clean".into(),
+            action: degu_core::oplog::OpAction::Trash,
+            path: "/source".into(),
+            bytes_allocated: 0,
+            inodes: 0,
+            trash_entry: None,
+            reclamation_id: Some(group.into()),
+            expected_identity: None,
+            destination_parent: None,
+            moved_by_path,
+            object_handle: None,
+            parent_handle: None,
+            outcome: OpOutcome::Ok,
+        }
+    }
+
+    // The ids say the opposite of the log: a node with a slow clock staged later.
     #[test]
-    fn log_group_newer_only() {
+    fn log_order_beats_clock() {
         use super::log_group_is_newer;
-        assert!(log_group_is_newer(Some("200-1-path"), Some("100-9")));
-        assert!(!log_group_is_newer(Some("100-1-path"), Some("200-9")));
-        // One clean, both routes: the tie leaves the WAL's group first.
-        assert!(!log_group_is_newer(Some("100-9-path"), Some("100-9")));
-        assert!(!log_group_is_newer(None, Some("100-9")));
-        assert!(!log_group_is_newer(Some("200-1"), None));
-        assert!(!log_group_is_newer(Some("legacy"), Some("100-9")));
+        let records = [staged("900-1"), staged("100-2-path")];
+        assert!(log_group_is_newer(
+            &records,
+            Some("100-2-path"),
+            Some("900-1")
+        ));
+        let records = [staged("100-2-path"), staged("900-1")];
+        assert!(!log_group_is_newer(
+            &records,
+            Some("100-2-path"),
+            Some("900-1")
+        ));
+    }
+
+    #[test]
+    fn missing_group_keeps_wal_first() {
+        use super::log_group_is_newer;
+        let records = [staged("100-1-path")];
+        assert!(!log_group_is_newer(
+            &records,
+            Some("100-1-path"),
+            Some("900-9")
+        ));
+        assert!(!log_group_is_newer(&records, None, Some("900-9")));
+        assert!(!log_group_is_newer(&records, Some("100-1-path"), None));
+    }
+
+    // Only a group moved by path has no other authority to wait for. Anything else
+    // the log names must not get in front of the WAL's group.
+    #[test]
+    fn unmarked_group_keeps_wal_first() {
+        use super::log_group_is_newer;
+        let records = [staged("900-1"), staged("950-2")];
+        assert!(!log_group_is_newer(&records, Some("950-2"), Some("900-1")));
+    }
+
+    // One clean's two groups restore sealed first, by rule, whatever their order.
+    #[test]
+    fn one_clean_restores_sealed_first() {
+        use super::log_group_is_newer;
+        let records = [staged("100-1"), staged("100-1-path")];
+        assert!(!log_group_is_newer(
+            &records,
+            Some("100-1-path"),
+            Some("100-1")
+        ));
     }
 
     use super::*;
@@ -446,6 +530,8 @@ mod tests {
             expected_identity: None,
             destination_parent: None,
             moved_by_path: false,
+            object_handle: None,
+            parent_handle: None,
             outcome: OpOutcome::Ok,
         }
     }

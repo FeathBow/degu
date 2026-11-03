@@ -817,14 +817,18 @@ pub(crate) fn probe_store_parent_backend_for_activation_support(
 /// Whether a directory that exists on the way to `path` is positively outside the
 /// certified filesystems, so that nothing could ever be anchored at `path`.
 ///
+/// This is what lets a session run with no authority at all, so a wrong `true` takes
+/// an account off sealed staging. A caller has to check there is no sign of a store
+/// before acting on it, and only a definite answer counts here: a component that
+/// cannot be opened or inspected is an error rather than a guess.
+///
 /// Asks each directory about its backend and nothing else. Authentication asks
 /// about ACLs first, and an NFSv4 mount answers that with `EOPNOTSUPP`, which is
 /// no answer about the backend at all. A component that does not exist yet ends
-/// the walk, since what is above it decided the question; one that cannot be
-/// opened or inspected is an error rather than a guess.
+/// the walk, since what is above it decided the question.
 pub(crate) fn chain_leaves_certified(path: &Path) -> Result<bool, StoreError> {
-    // Following symlinks: this grants nothing, and a home reached through a link
-    // lives on whatever the link leads to.
+    // Following symlinks: a home reached through a link lives on whatever the link
+    // leads to, and that is what could or could not hold an anchor.
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let mut current_path = PathBuf::from("/");
     let mut current = rustix::fs::open("/", flags, Mode::empty())

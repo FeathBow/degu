@@ -827,10 +827,16 @@ fn anchor_chain_unsupported() -> bool {
     let Ok(locator) = ActivationAnchorLocator::for_current_euid_self() else {
         return false;
     };
-    matches!(
-        crate::seal::store::chain_leaves_certified(locator.as_path()),
-        Ok(true)
-    )
+    chain_rules_out_anchor(crate::seal::store::chain_leaves_certified(
+        locator.as_path(),
+    ))
+}
+
+/// A chain that could not be read says nothing, and neither does one that stayed on
+/// certified filesystems. Reading either as "no anchor could exist" would take an
+/// ordinary account off sealed staging.
+fn chain_rules_out_anchor(probe: Result<bool, StoreError>) -> bool {
+    matches!(probe, Ok(true))
 }
 
 pub(super) fn ensure_authority_claim(
@@ -905,4 +911,21 @@ where
         on_selected_published,
     )?;
     Ok(expected)
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn only_definite_chain_counts() {
+        assert!(chain_rules_out_anchor(Ok(true)));
+        assert!(!chain_rules_out_anchor(Ok(false)));
+        assert!(!chain_rules_out_anchor(Err(
+            StoreError::BackendInspection {
+                path: "/".into(),
+                reason: CertificationError::MountInfoMissing,
+            }
+        )));
+    }
 }

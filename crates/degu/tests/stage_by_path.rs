@@ -215,6 +215,7 @@ impl Anchorless {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let degu = self.state.path().join("degu");
         std::fs::create_dir_all(&degu).unwrap();
+        support::make_tree_non_shared_writable(self.state.path()).unwrap();
         std::fs::write(
             degu.join("trashroots"),
             format!("{}\n", serde_json::to_string(&root).unwrap()),
@@ -908,6 +909,7 @@ fn visible_store_strands_account() {
     let account = Anchorless::new();
     let cache = make_cache(account.home.path(), "pip");
     std::fs::create_dir_all(account.state.path().join("degu/sealed-staging")).unwrap();
+    support::make_tree_non_shared_writable(account.state.path()).unwrap();
 
     let doctor = account.run(&["doctor", "--json"]);
     assert!(!doctor.status.success());
@@ -1030,6 +1032,8 @@ impl Mixed {
         let anchor = state.path().join("degu-integration-activation-anchor");
         std::fs::create_dir_all(&anchor).unwrap();
         std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A parent the ambient umask left group-writable could rename the anchor.
+        support::make_tree_non_shared_writable(state.path()).unwrap();
         let anchor = std::fs::canonicalize(&anchor).unwrap();
         Some(Self {
             home,

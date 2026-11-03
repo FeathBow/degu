@@ -780,7 +780,9 @@ fn busy_root_stops_session() {
             state.path().as_os_str().to_owned(),
         )],
     );
-    std::fs::create_dir_all(state.path().join("degu")).unwrap();
+    let degu = state.path().join("degu");
+    std::fs::create_dir_all(&degu).unwrap();
+    std::fs::set_permissions(&degu, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     register_trash_root(state.path(), &root).unwrap();
     let held = std::fs::File::create(parent.path().join(".degu-trash.lock")).unwrap();
     held.try_lock().unwrap();

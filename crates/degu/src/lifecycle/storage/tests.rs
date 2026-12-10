@@ -833,6 +833,35 @@ fn new_root_needs_evidence() {
     assert!(refusal.contains("0001-foreign"), "{refusal}");
 }
 
+// The record a session writes from the WAL names a sealed entry, so it is not what
+// shows an object was moved by path. The same record carrying the by-path mark is,
+// which is what says the refusal is about the mark and not about the fixture.
+#[test]
+fn repaired_record_proves_nothing() {
+    use crate::lifecycle::journal::{OperationLog, RepairRecord, repair_record};
+    let (_parent, ctx, root) = root_fixture();
+    let object = root.join("0001-pip");
+    std::fs::create_dir(&object).unwrap();
+    let repaired = repair_record(RepairRecord {
+        path: ctx.home.join(".cache/pip"),
+        bytes_allocated: 0,
+        inodes: 1,
+        trash_entry: object.clone(),
+        reclamation_id: "repaired".to_owned(),
+        expected_identity: degu_core::oplog::ObjectIdentity::capture(&object).unwrap(),
+        destination_parent: None,
+    });
+    let log = OperationLog::new(&ctx);
+    log.append(&repaired).unwrap();
+    let refusal = super::unproven_new_root(&ctx, &root).unwrap();
+    assert!(refusal.contains("0001-pip"), "{refusal}");
+
+    let mut by_path = repaired;
+    by_path.moved_by_path = true;
+    log.append(&by_path).unwrap();
+    assert_eq!(super::unproven_new_root(&ctx, &root), None);
+}
+
 // One already registered passed the session's gate and need not be asked again per
 // finding, which is what keeps a long plan from reading the log each time.
 #[test]

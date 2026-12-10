@@ -516,7 +516,7 @@ impl MutationSession {
                 ) && error.is_disk_full() =>
             {
                 SealedPurgeOutcome::Blocked(format!(
-                    "no room to check the entry before deleting it, so nothing was deleted and it stays in the trash; free some space and purge again: {}",
+                    "no room to check the entry before deleting it, on disk or in memory, so nothing was deleted and it stays in the trash; free some space and purge again: {}",
                     failure::root_cause(&error)
                 ))
             }

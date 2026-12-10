@@ -73,6 +73,9 @@ fn resumed_wal_limit() -> u64 {
     }
     MAX_WAL_LEN
 }
+/// Well past the frames one purge writes before it has freed anything, while a
+/// rounding error against any quota it could be charged to.
+pub(crate) const WAL_TAIL_RESERVE: u64 = 64 * 1024;
 /// How much a compaction must reclaim before its rewrite pays for itself.
 const COMPACTION_MIN_RECLAIMED_BYTES: u64 = 1024 * 1024;
 /// ...and what share of the file, as a divisor, so a long-lived store is not
@@ -725,6 +728,9 @@ pub trait DurableWrite: Write {
     /// writer an append is about to use. A short read is an error: a caller asks
     /// for the exact extent of a frame it already knows is committed.
     fn read_committed(&self, start: u64, into: &mut [u8]) -> io::Result<()>;
+    /// Asks the filesystem to set aside blocks past `from` without moving EOF.
+    /// A writer with no file has nothing to ask.
+    fn reserve_blocks(&self, _from: u64, _bytes: u64) {}
 }
 
 /// Reads `extent` out of `bytes`, for the writers that keep the WAL in memory:
@@ -763,6 +769,15 @@ impl DurableWrite for File {
 
     fn read_committed(&self, start: u64, into: &mut [u8]) -> io::Result<()> {
         std::os::unix::fs::FileExt::read_exact_at(self, into, start)
+    }
+
+    fn reserve_blocks(&self, from: u64, bytes: u64) {
+        // Nothing depends on this having worked, and a full disk is exactly when
+        // it will not. Length, replay and the WAL's limits all read EOF.
+        #[cfg(target_os = "linux")]
+        let _ = rustix::fs::fallocate(self, rustix::fs::FallocateFlags::KEEP_SIZE, from, bytes);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (from, bytes);
     }
 }
 
@@ -848,6 +863,19 @@ impl<W: DurableWrite> SealWal<W> {
             return Err(AppendError::InvalidState("test WAL writer is not empty"));
         }
         Ok(Self::from_validated(writer, 0, max_wal_len))
+    }
+
+    /// Sets blocks aside past EOF, while there is room, for the frames a purge
+    /// has to write before it has freed anything. Those land in the last block
+    /// the WAL already has, and without this one purge in ten on a 4 KiB block
+    /// finds them crossing into a block a full quota will not give it.
+    ///
+    /// This is a best effort, not a promise: an account full since before its
+    /// last session has none, truncating a torn tail or compacting into a new file
+    /// loses them until the next call, and other frames can use them first.
+    pub(crate) fn reserve_tail(&self) {
+        self.writer
+            .reserve_blocks(self.committed_len, WAL_TAIL_RESERVE);
     }
 
     fn append_synced(&mut self, record: &SealRecord) -> Result<(), AppendError> {
@@ -1342,7 +1370,11 @@ impl<W: DurableWrite> SealWal<W> {
         &mut self,
         proof: ExactVerifiedCommit,
     ) -> Result<(), AppendError> {
-        self.transition_staging(proof.transaction(), TransactionState::VerifiedCommitted)
+        self.transition_staging(proof.transaction(), TransactionState::VerifiedCommitted)?;
+        // A staging can use a whole reservation, and the next session may be the
+        // one that finds the account full.
+        self.reserve_tail();
+        Ok(())
     }
 
     pub(crate) fn record_purgeable(
@@ -2928,6 +2960,10 @@ impl DurableWrite for RecoverySession {
 
     fn read_committed(&self, start: u64, into: &mut [u8]) -> io::Result<()> {
         self.lock.as_file().read_committed(start, into)
+    }
+
+    fn reserve_blocks(&self, from: u64, bytes: u64) {
+        self.lock.as_file().reserve_blocks(from, bytes);
     }
 }
 

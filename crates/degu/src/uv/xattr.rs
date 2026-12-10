@@ -41,7 +41,13 @@ pub(in crate::uv) fn names(fd: &impl AsFd) -> io::Result<Vec<u8>> {
 
 fn list(fd: &impl AsFd, buffer: &mut [u8]) -> io::Result<usize> {
     loop {
-        match rustix::fs::flistxattr(fd.as_fd(), &mut *buffer) {
+        // rustix answers an empty buffer with zero, not with the size.
+        let listed = if buffer.is_empty() {
+            rustix::fs::flistxattr_query(fd.as_fd())
+        } else {
+            rustix::fs::flistxattr(fd.as_fd(), &mut *buffer)
+        };
+        match listed {
             Ok(size) => return Ok(size),
             Err(rustix::io::Errno::INTR) => continue,
             Err(error) => return Err(error.into()),

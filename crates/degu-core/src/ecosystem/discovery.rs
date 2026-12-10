@@ -2,9 +2,22 @@
 
 use super::environment::DetectCtx;
 use super::incompleteness::{IncompleteRegions, RegionCause};
-use crate::finding::{FindingCandidate, FindingFacts};
+use crate::finding::{FindingCandidate, FindingFacts, FindingKind};
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// A tool's own cleanup command, as a reader short of room would be told about it.
+/// A command that could break something still in use does not belong here, however
+/// much it would free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupHint {
+    pub command: &'static str,
+    /// The findings it can shrink: a tool's other findings do not count toward what
+    /// it is said to hold, because this command never reaches them.
+    pub covers: FindingKind,
+    /// What running it costs, as the end of a sentence.
+    pub effect: &'static str,
+}
 
 /// An ecosystem adapter: discovers, never deletes.
 pub trait Ecosystem: Send + Sync {
@@ -48,6 +61,12 @@ pub trait Ecosystem: Send + Sync {
     /// never plans it by default. Any doubt answers `false`.
     fn matches_redirect_layout(&self, _path: &Path) -> bool {
         false
+    }
+
+    /// The tool's own command for shrinking its cache, when it has one. Only ever
+    /// shown, to a reader who has to free room without degu; degu does not run it.
+    fn cleanup_hint(&self) -> Option<CleanupHint> {
+        None
     }
 
     fn relocations(&self) -> Vec<Relocation> {

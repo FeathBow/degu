@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::cli::TrashPurgeArgs;
 use crate::commands::prompt::confirm_permanent_delete;
+use crate::commands::room;
 use crate::lifecycle::{Lifecycle, TrashPurgePlan};
 use crate::native::{
     ActionKind, ActionResultOwner, NotStartedReason, QuotaActionReport, coordinate,
@@ -16,6 +17,10 @@ use crate::runtime::Ui;
 use serde::Serialize;
 
 pub(super) fn run(args: TrashPurgeArgs, ui: Ui) -> Result<()> {
+    purge_selected(args, ui).map_err(|error| room::advise(error, room::Case::Purge, None, &[]))
+}
+
+fn purge_selected(args: TrashPurgeArgs, ui: Ui) -> Result<()> {
     let json = args.output.json;
     let yes = args.yes;
     let ctx = DetectCtx::from_process()?;
@@ -96,7 +101,12 @@ pub(super) fn run(args: TrashPurgeArgs, ui: Ui) -> Result<()> {
             .and_then(|()| crate::native::print_human(&observation, ui.colors))
     };
     if report.unpurged().next().is_some() {
-        anyhow::bail!("one or more trash entries failed to purge")
+        let reasons = report.unpurged().map(|(_, reason)| reason.as_str());
+        return Err(room::batch_failure(
+            "one or more trash entries failed to purge",
+            reasons,
+            false,
+        ));
     }
     output_result
 }

@@ -4,7 +4,10 @@ use crate::commands::guidance::{
     self, CleanPreviewState, CleanResultState, OutputMode, Request, Workflow,
 };
 use crate::commands::prompt::{confirm_permanent_delete, confirm_required};
-use crate::lifecycle::{CleanExecution, ExpiryPlan, Lifecycle, MutationSession, PurgeReport};
+use crate::commands::room;
+use crate::lifecycle::{
+    CleanExecution, CleanExecutionFailure, ExpiryPlan, Lifecycle, MutationSession, PurgeReport,
+};
 use crate::native::{
     ActionKind, ActionResultOwner, NotStartedReason, QuotaActionReport, StartedActionOutcome,
     coordinate, not_attempted_action, planned_action,
@@ -24,11 +27,52 @@ pub(super) struct CleanQuotaObservations {
 }
 
 pub(super) fn run(prepared: PreparedClean) -> Result<()> {
-    if prepared.settings.json {
+    let ctx = prepared.ctx.clone();
+    let natives = native_commands(&prepared);
+    let result = if prepared.settings.json {
         run_json(prepared)
     } else {
         run_human(prepared)
+    };
+    result.map_err(|error| room::advise(error, room::Case::Clean, Some(&ctx), &natives))
+}
+
+/// Tools degu will not touch here still have commands of their own, and they are
+/// often the ones with room to give.
+fn native_commands(prepared: &PreparedClean) -> Vec<room::Native> {
+    room::native_commands(
+        prepared
+            .plan
+            .items()
+            .iter()
+            .chain(prepared.exclusions.policy_visible()),
+    )
+}
+
+fn room_paths(prepared: &PreparedClean) -> Vec<PathBuf> {
+    std::iter::once(prepared.ctx.xdg_state())
+        .chain(
+            prepared
+                .plan
+                .items()
+                .iter()
+                .map(|finding| finding.path().to_path_buf()),
+        )
+        .collect()
+}
+
+fn print_room_lines(prepared: &PreparedClean, lines: &[String]) -> Result<()> {
+    for line in lines {
+        crate::output::stdoutln!(
+            "{}",
+            prepared.settings.ui.toned_prose(
+                0,
+                line,
+                crate::presentation::semantic::Tone::Secondary
+            )
+        )?;
     }
+    Ok(())
 }
 
 /// A hung-up stdout means the invoker walked away; stop before the irreversible
@@ -108,7 +152,7 @@ fn run_json(prepared: PreparedClean) -> Result<()> {
     crate::native::print_warnings(&observations.direct_purge, prepared.settings.ui.colors);
     crate::native::print_warnings(&expiry.observation, prepared.settings.ui.colors);
     let output_result = output::print_json(&prepared, &executed, &expiry, &observations);
-    ensure_clean_success(clean_failed)?;
+    ensure_clean_success(&executed)?;
     ensure_expiry_success(&expiry)?;
     output_result
 }
@@ -154,6 +198,14 @@ fn run_human_preview(prepared: &PreparedClean) -> Result<()> {
     let expiry_plan = Lifecycle::new(&prepared.ctx).plan_expired()?;
     output::print_plan(prepared)?;
     output::print_expiry_plan(&expiry_plan, prepared, true)?;
+    print_room_lines(
+        prepared,
+        &room::preview_hint(
+            &prepared.ctx,
+            &room_paths(prepared),
+            &native_commands(prepared),
+        ),
+    )?;
     print_preview_next(prepared)
 }
 
@@ -208,11 +260,15 @@ fn execute_human_plan(
             } else {
                 output::print_expiry(&expiry, prepared.settings.ui.colors)?;
                 crate::native::print_human(&expiry.observation, prepared.settings.ui.colors)?;
+                if !prepared.settings.purge && !executed.is_empty() {
+                    let lines = room::staged_hint(&prepared.ctx, &room_paths(&prepared));
+                    print_room_lines(&prepared, &lines)?;
+                }
                 Ok(())
             }
         })
         .and_then(|()| print_result_next(&prepared, &executed));
-    ensure_clean_success(failed)?;
+    ensure_clean_success(&executed)?;
     ensure_expiry_success(&expiry)?;
     output_result
 }
@@ -349,22 +405,37 @@ fn print_result_next(
     })
 }
 
-fn ensure_clean_success(failed: bool) -> Result<()> {
-    if failed {
-        anyhow::bail!("one or more clean locations failed");
+fn ensure_clean_success(executed: &[CleanExecution]) -> Result<()> {
+    const FAILED: &str = "one or more clean locations failed";
+    if !executed.iter().any(CleanExecution::failed) {
+        return Ok(());
     }
-    Ok(())
+    let waiting = executed.iter().any(|item| {
+        matches!(
+            item.failure(),
+            Some(
+                CleanExecutionFailure::AwaitingRoom { .. }
+                    | CleanExecutionFailure::RecoveryBlocked { .. }
+            )
+        )
+    });
+    let reasons = executed
+        .iter()
+        .filter(|item| item.failed())
+        .filter_map(CleanExecution::failure_reason);
+    Err(room::batch_failure(FAILED, reasons, waiting))
 }
 
 fn ensure_expiry_success(expiry: &ExpiryExecution) -> Result<()> {
-    if expiry
-        .report
-        .as_ref()
-        .is_some_and(|report| report.unpurged().next().is_some())
-    {
-        anyhow::bail!("one or more expired trash entries failed to purge");
+    const FAILED: &str = "one or more expired trash entries failed to purge";
+    let Some(report) = &expiry.report else {
+        return Ok(());
+    };
+    if report.unpurged().next().is_none() {
+        return Ok(());
     }
-    Ok(())
+    let reasons = report.unpurged().map(|(_, reason)| reason.as_str());
+    Err(room::batch_failure(FAILED, reasons, false))
 }
 
 #[cfg(test)]

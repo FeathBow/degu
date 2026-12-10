@@ -1,10 +1,20 @@
-use degu_core::ecosystem::{DetectCtx, Ecosystem, Relocation, Root, RootOutcome, ScanOutcome};
+use degu_core::ecosystem::{
+    CleanupHint, DetectCtx, Ecosystem, Relocation, Root, RootOutcome, ScanOutcome,
+};
 use degu_core::finding::{FindingFacts, FindingKind, Ownership, Recovery, RegenCost};
 use std::path::PathBuf;
 
 pub struct Apptainer;
 
 impl Ecosystem for Apptainer {
+    fn cleanup_hint(&self) -> Option<CleanupHint> {
+        Some(CleanupHint {
+            command: "apptainer cache clean",
+            covers: FindingKind::ContainerCache,
+            effect: "the next pull downloads it again",
+        })
+    }
+
     fn id(&self) -> &'static str {
         "apptainer"
     }

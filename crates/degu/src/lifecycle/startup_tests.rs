@@ -52,6 +52,28 @@ fn missing_fixed_anchor_blocks_without_creating_a_store() {
 }
 
 #[test]
+fn activation_short_of_room() {
+    let (_temp, ctx) = context();
+    let failing = |errno| {
+        storage::sealed_staging_store_for_mutation_with(&ctx, |path| {
+            Err(StoreActivationError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::from_raw_os_error(errno),
+            })
+        })
+        .err()
+        .expect("the activation failed")
+    };
+    let short = format!("{:#}", failing(libc::EDQUOT));
+    assert!(short.contains("no room to set up"), "{short}");
+    assert!(short.contains("nothing was moved"), "{short}");
+    // Freeing space would not help this one, so it keeps doctor's remedy.
+    let other = format!("{:#}", failing(libc::EIO));
+    assert!(!other.contains("no room"), "{other}");
+    assert!(other.contains("failed to discover or activate"), "{other}");
+}
+
+#[test]
 fn clean_lock_selects_forward_staging_for_restorable_and_direct_purge() {
     let (_temp, ctx) = context();
     let lock = std::fs::File::create(ctx.xdg_state().join("degu/test-session-lock")).unwrap();

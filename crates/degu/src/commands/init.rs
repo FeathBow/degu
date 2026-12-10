@@ -88,10 +88,19 @@ fn refuse_activated_store_in(
 /// is evidence and not proof: it catches the case degu itself creates by
 /// default, which is the one people land in.
 pub(crate) fn run(json: bool) -> Result<()> {
+    set_up(json).map_err(|error| {
+        crate::commands::room::advise(error, crate::commands::room::Case::Init, None, &[])
+    })
+}
+
+fn set_up(json: bool) -> Result<()> {
     let cleared = every_refusal_made_first()?;
     publish_the_namespace_provisioning_requires(&cleared)?;
     let outcome = match initialize_current_euid_self_authority() {
         Ok(outcome) => outcome,
+        Err(error) if degu_core::room::ran_out_of_room(&error) => {
+            return Err(error).context("no room to set up this account, so setup did not finish");
+        }
         Err(error @ SelfAuthorityInitializationError::PostProvision(_)) => {
             let SelfAuthorityInitializationError::PostProvision(failure) = &error else {
                 unreachable!("matched post-provision initialization error")

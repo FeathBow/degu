@@ -63,6 +63,9 @@ pub(super) fn isolate_partial_tail(file: &mut std::fs::File) -> std::io::Result<
 
 pub(super) struct TrashRecord<'a> {
     pub(super) finding: &'a Finding,
+    /// Where the entry came from, which a sealed record has to spell as the WAL
+    /// projects it rather than as discovery found it.
+    pub(super) path: &'a Path,
     pub(super) trash_entry: Option<PathBuf>,
     pub(super) reclamation_id: Option<String>,
     pub(super) expected_identity: Option<ObjectIdentity>,
@@ -74,7 +77,7 @@ pub(super) fn trash_record(request: TrashRecord<'_>) -> OpRecord {
     stamped_record(RecordFields {
         command: "clean".to_string(),
         action: OpAction::Trash,
-        path: request.finding.path().to_path_buf(),
+        path: request.path.to_path_buf(),
         bytes_allocated: request.finding.bytes_allocated(),
         inodes: request.finding.inodes(),
         trash_entry: request.trash_entry,
@@ -82,6 +85,32 @@ pub(super) fn trash_record(request: TrashRecord<'_>) -> OpRecord {
         expected_identity: request.expected_identity,
         destination_parent: request.destination_parent,
         outcome: request.outcome,
+    })
+}
+
+/// A staged entry the WAL holds and the log has no record of.
+pub(super) struct RepairRecord {
+    pub(super) path: PathBuf,
+    pub(super) bytes_allocated: u64,
+    pub(super) inodes: u64,
+    pub(super) trash_entry: PathBuf,
+    pub(super) reclamation_id: String,
+    pub(super) expected_identity: ObjectIdentity,
+    pub(super) destination_parent: Option<ObjectIdentity>,
+}
+
+pub(super) fn repair_record(request: RepairRecord) -> OpRecord {
+    stamped_record(RecordFields {
+        command: "clean".to_string(),
+        action: OpAction::Trash,
+        path: request.path,
+        bytes_allocated: request.bytes_allocated,
+        inodes: request.inodes,
+        trash_entry: Some(request.trash_entry),
+        reclamation_id: Some(request.reclamation_id),
+        expected_identity: Some(request.expected_identity),
+        destination_parent: request.destination_parent,
+        outcome: OpOutcome::Ok,
     })
 }
 

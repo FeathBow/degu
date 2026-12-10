@@ -216,6 +216,7 @@ fn undo_retries_cleanly() {
             match error.disposition() {
                 VerifiedUndoFailureDisposition::NotStarted => {
                     before_intent += 1;
+                    assert!(!error.waits_for_room(), "{label}");
                     assert_eq!(
                         ready.state(ROOT),
                         Some(TransactionState::VerifiedCommitted),
@@ -233,6 +234,7 @@ fn undo_retries_cleanly() {
                 }
                 VerifiedUndoFailureDisposition::RecoveryBlocked => {
                     after_modes += 1;
+                    assert!(error.waits_for_room(), "{label}");
                     assert_eq!(
                         ready.state(ROOT),
                         Some(TransactionState::UndoModesRestored),
@@ -1069,6 +1071,7 @@ fn undo_sync_outranks() {
             assert!(!disarm_fault(), "{label}: the removal must have failed");
             assert!(!disarm_sweep_sync(), "{label}: the sync must have failed");
             assert!(!error.is_disk_full(), "{label}: {error}");
+            assert!(!error.waits_for_room(), "{label}: {error}");
             assert!(
                 is_failed_sync(std::error::Error::source(&error)),
                 "{label}: {error}"
@@ -1085,6 +1088,101 @@ fn undo_sync_outranks() {
             );
         }
     }
+}
+
+/// The WAL fills at each write an undo makes in turn. This is no scratch failure, so
+/// `is_disk_full` does not see it. Once the intent is durable, startup recovery has to
+/// deal with the undo before anything else can start, so nothing may offer a purge.
+#[test]
+fn undo_wal_full_waits() {
+    let (mut before_intent, mut finished, mut unknown) = (0, 0, 0);
+    for write in 0.. {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        let label = format!("write {write}");
+        let mut ready = stage_production(&fixture, ROOT);
+        crate::seal::wal::FAIL_WRITE_AFTER.with(|next| next.set(Some((write, libc::ENOSPC))));
+        let result = run_undo(&mut ready, &fixture);
+        if crate::seal::wal::FAIL_WRITE_AFTER
+            .with(std::cell::Cell::take)
+            .is_some()
+        {
+            result.expect(&label);
+            assert_restored(&fixture, &label);
+            break;
+        }
+        let error = result.expect_err(&label);
+        assert!(!error.is_disk_full(), "{label}: {error}");
+        if error.disposition() == VerifiedUndoFailureDisposition::NotStarted {
+            // The intent never landed: nothing is pending, and a purge could run.
+            before_intent += 1;
+            assert!(!error.waits_for_room(), "{label}: {error}");
+            assert_eq!(
+                ready.state(ROOT),
+                Some(TransactionState::VerifiedCommitted),
+                "{label}"
+            );
+            drop(ready);
+            let mut ready = reopen(&fixture);
+            run_undo(&mut ready, &fixture).expect(&label);
+            assert_restored(&fixture, &label);
+            continue;
+        }
+        assert_eq!(
+            error.disposition(),
+            VerifiedUndoFailureDisposition::RecoveryBlocked,
+            "{label}"
+        );
+        assert!(error.waits_for_room(), "{label}: {error}");
+        drop(ready);
+        let (engine, report) = SealedStagingEngine::open(&fixture.store).unwrap();
+        match engine.recover_startup(report, |_, _| Ok(fixture.raw_anchors())) {
+            Ok((ready, _)) => {
+                finished += 1;
+                assert_eq!(
+                    ready.state(ROOT),
+                    Some(TransactionState::Restored),
+                    "{label}"
+                );
+                assert_restored(&fixture, &label);
+            }
+            // The rename ran and the frame saying so did not land. Recovery has no
+            // authority to guess which side it is on, so room alone does not settle
+            // this one, and its message has to leave room for that. Nothing is lost.
+            Err(error) => {
+                unknown += 1;
+                assert!(
+                    error.to_string().contains("RenameOutcomeUnknown"),
+                    "{label}: {error}"
+                );
+                assert!(fixture.source_root.join("child/data").is_file(), "{label}");
+            }
+        }
+    }
+    assert_eq!(before_intent, 1);
+    assert!(finished > 0);
+    assert_eq!(unknown, 1);
+}
+
+/// A failure that is not a shortage is not waiting for room, whichever frame it hits.
+#[test]
+fn undo_wal_eio_stays() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut ready = stage_production(&fixture, ROOT);
+    crate::staging::recovery::AFTER_UNDO_MODES_RESTORED.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            crate::seal::wal::FAIL_WRITE_AFTER.with(|next| next.set(Some((0, libc::EIO))));
+        }));
+    });
+    let error = run_undo(&mut ready, &fixture).unwrap_err();
+    assert_eq!(
+        error.disposition(),
+        VerifiedUndoFailureDisposition::RecoveryBlocked
+    );
+    assert!(!error.waits_for_room(), "{error}");
 }
 
 #[test]

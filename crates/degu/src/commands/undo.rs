@@ -1,4 +1,5 @@
 use crate::commands::guidance::{self, OutputMode, Request, UndoState, Workflow};
+use crate::commands::room;
 use crate::lifecycle::{
     Lifecycle, UndoAmbiguousEntry, UndoEntry, UndoFailedEntry, UndoLogFailure, UndoReport,
 };
@@ -55,7 +56,17 @@ struct LogFailureJson<'a> {
 /// the plan was made is refused rather than replaced.
 pub(crate) fn run(json: bool, ui: crate::runtime::Ui, reclamation_id: Option<&str>) -> Result<()> {
     let ctx = degu_core::ecosystem::DetectCtx::from_process()?;
-    let mut session = Lifecycle::new(&ctx).lock()?;
+    restore_latest(&ctx, json, ui, reclamation_id)
+        .map_err(|error| room::advise(error, room::Case::Undo, Some(&ctx), &[]))
+}
+
+fn restore_latest(
+    ctx: &degu_core::ecosystem::DetectCtx,
+    json: bool,
+    ui: crate::runtime::Ui,
+    reclamation_id: Option<&str>,
+) -> Result<()> {
+    let mut session = Lifecycle::new(ctx).lock()?;
     let Some(report) = session.undo(reclamation_id)? else {
         print_none(json)?;
         return Ok(());
@@ -76,7 +87,12 @@ pub(crate) fn run(json: bool, ui: crate::runtime::Ui, reclamation_id: Option<&st
         })
     });
     if report.has_failures() {
-        anyhow::bail!("one or more undo operations did not complete cleanly")
+        let reasons = report.failed.iter().map(|entry| entry.reason.as_str());
+        return Err(room::batch_failure(
+            "one or more undo operations did not complete cleanly",
+            reasons,
+            report.awaiting_room,
+        ));
     }
     if report.has_ambiguity() {
         anyhow::bail!("one or more entries have ambiguous staging state")

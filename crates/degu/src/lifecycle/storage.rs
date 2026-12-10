@@ -207,6 +207,12 @@ where
     let desired = parent.join(SEALED_STAGING_STORE_NAME);
 
     activate(&desired).map_err(|error| {
+        // Nothing has been staged before a store exists, and the doctor's advice
+        // to resolve the state does not say that room is what it wants.
+        if degu_core::room::ran_out_of_room(&error) {
+            return anyhow::Error::new(error)
+                .context("no room to set up the sealed-staging store, so nothing was moved");
+        }
         // The state is the same one `degu doctor` reports, so say what doctor
         // says. Without this the reader gets two paths and no way forward.
         let remedy = crate::commands::doctor::activation_remedy(&error);

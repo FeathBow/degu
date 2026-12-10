@@ -48,6 +48,13 @@ pub fn entrypoint() -> ExitCode {
                 &render_error(&error),
                 colors,
             );
+            if let Some(advised) = error.downcast_ref::<commands::room::Advised>() {
+                presentation::print_stderr_note(
+                    presentation::Severity::Note,
+                    &advised.text(),
+                    colors,
+                );
+            }
             ExitCode::FAILURE
         }
     }

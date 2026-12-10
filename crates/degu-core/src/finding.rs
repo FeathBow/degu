@@ -266,4 +266,18 @@ impl Finding {
     pub fn disposition(&self) -> &Disposition {
         &self.disposition
     }
+
+    /// Whether what is at this path is not only this account's to remove: a shared
+    /// or foreign-writable directory, or one holding credentials or mixed tool state.
+    pub fn has_authority_constraint(&self) -> bool {
+        self.disposition.reason.as_deref().is_some_and(|reason| {
+            [
+                crate::safety::MIXED_STATE_AI_TOOL_REASON,
+                crate::safety::PROTECTED_CREDENTIAL_REASON,
+                crate::safety::SHARED_WRITABLE_REASON,
+                crate::safety::UNTRUSTED_PARENT_REASON,
+            ]
+            .contains(&reason)
+        })
+    }
 }

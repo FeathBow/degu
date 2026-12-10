@@ -440,13 +440,16 @@ impl CleanExecution {
         }
     }
 
+    /// A log that ran out of room is not one of these: the next run settles it
+    /// with room, which is what its own note tells the reader.
     pub(crate) fn requires_manual_recovery(&self) -> bool {
-        matches!(
-            self.state,
-            CleanState::Quarantined { .. }
-                | CleanState::RecoveryBlocked { .. }
-                | CleanState::UnverifiedDestination { .. }
-        )
+        match &self.state {
+            CleanState::RecoveryBlocked { reason, .. } => {
+                !degu_core::room::says_out_of_room(reason)
+            }
+            CleanState::Quarantined { .. } | CleanState::UnverifiedDestination { .. } => true,
+            _ => false,
+        }
     }
 
     fn staged(staged: CommittedStage) -> Self {

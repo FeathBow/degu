@@ -896,6 +896,38 @@ fn lease_syncs_once() {
     assert_eq!(syncs(), before + 1);
 }
 
+// A read that lands inside a session's append or compaction is asked again.
+#[test]
+fn settled_read_retries() {
+    let mut reads = 0;
+    let answer = read_settled(|| {
+        reads += 1;
+        if reads < 2 {
+            Err(crate::seal::wal::WalRoomError::Io(std::io::Error::other(
+                "caught part way through",
+            )))
+        } else {
+            Ok(7)
+        }
+    });
+    assert_eq!(answer.unwrap(), 7);
+    assert_eq!(reads, 2);
+}
+
+// A failure that survives the moment is the WAL's own, and it is reported.
+#[test]
+fn settled_read_gives_up() {
+    let mut reads = 0;
+    let answer = read_settled::<()>(|| {
+        reads += 1;
+        Err(crate::seal::wal::WalRoomError::Io(std::io::Error::other(
+            "still broken",
+        )))
+    });
+    assert!(answer.is_err());
+    assert_eq!(reads, UNLEASED_READ_ATTEMPTS);
+}
+
 #[test]
 fn backend_refusal_is_definite() {
     use crate::backend::{CertificationError, CertifiedLocalBackend};

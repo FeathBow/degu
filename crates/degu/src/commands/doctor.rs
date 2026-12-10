@@ -2,16 +2,18 @@ use crate::output::stdoutln;
 use crate::presentation::escape_terminal_text;
 use anyhow::{Result, anyhow};
 use degu_core::activation::{
-    ActivationAuthorityMode, CurrentEuidAuthorityReadiness, StoreActivationError,
-    StoreActivationKind, check_current_euid_authority_readiness,
+    ActivationAuthorityMode, CurrentEuidAuthorityReadiness, CurrentEuidInspection,
+    StoreActivationError, StoreActivationKind, inspect_euid_authority,
 };
+use degu_core::authority::TransactionState;
 use degu_core::backend::{CertificationError, CertifiedLocalBackend};
 use degu_core::provision::AccountBaseError;
 use degu_core::seal::store::StoreError;
+use degu_core::seal::wal::{StandingTransaction, TransactionStanding, WalRoomError};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 const CHECK_ID: &str = "account_readiness";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -70,10 +72,112 @@ struct DoctorReport {
     backend: Option<&'static str>,
     reason: Option<&'static str>,
     remediation: Option<&'static str>,
+    /// What the store holds that stops anything, or may be part way through.
+    store_transactions: Vec<TransactionReport>,
+    /// Why the store could not be read, so what it holds is unknown.
+    store_read_error: Option<String>,
     mutated: bool,
 }
 
+/// One transaction as the report names it.
+#[derive(Debug, Serialize)]
+struct TransactionReport {
+    id: String,
+    state: TransactionState,
+    standing: TransactionStanding,
+    entry: Option<String>,
+}
+
+impl TransactionReport {
+    fn new(transaction: &StandingTransaction) -> Self {
+        Self {
+            id: transaction
+                .id
+                .0
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            state: transaction.state,
+            standing: transaction.standing,
+            entry: transaction
+                .entry
+                .as_ref()
+                .map(|entry| entry.to_string_lossy().into_owned()),
+        }
+    }
+
+    /// What it means, in the words a reader acts on. The state alone does not say
+    /// how much is stopped, which is the difference that decides what they do.
+    fn human_standing(&self) -> &'static str {
+        match self.standing {
+            TransactionStanding::BlocksStore => "blocks every clean, undo, and purge",
+            TransactionStanding::HoldsEntry => {
+                "holds this entry; the rest of the store keeps working"
+            }
+            TransactionStanding::Unsettled => {
+                "running or interrupted; the next clean, undo, or purge finishes or reports it"
+            }
+        }
+    }
+}
+
 impl DoctorReport {
+    /// The whole answer to what `degu doctor` asked, so that dropping the store's
+    /// transactions on the way to the report is something a test can see.
+    fn of_inspection(inspection: Result<CurrentEuidInspection, StoreActivationError>) -> Self {
+        match inspection {
+            Ok(inspection) => Self::from_readiness(inspection.readiness)
+                .with_transactions(inspection.transactions),
+            Err(error) => Self::failed(&error),
+        }
+    }
+
+    /// Lets what the store holds overrule a verdict that was only about the
+    /// authority. An authority that is itself in trouble keeps its own answer: that
+    /// is what the reader has to deal with first, and the transactions it can still
+    /// name are listed beside it.
+    fn with_transactions(
+        mut self,
+        transactions: Result<Vec<StandingTransaction>, WalRoomError>,
+    ) -> Self {
+        let transactions = match transactions {
+            Ok(transactions) => transactions,
+            Err(error) => {
+                self.store_read_error = Some(error.to_string());
+                if self.status.is_ready() {
+                    self.status = ReadinessStatus::Uncertain;
+                    self.reason =
+                        Some("the store's seal WAL could not be read, so what it holds is unknown");
+                    self.remediation = Some(
+                        "retry; if it persists, stop mutation and inspect the WAL, which every clean, undo, and purge reads first",
+                    );
+                }
+                return self;
+            }
+        };
+        self.store_transactions = transactions.iter().map(TransactionReport::new).collect();
+        let holds = |standing| transactions.iter().any(|item| item.standing == standing);
+        let verdict = if holds(TransactionStanding::BlocksStore) {
+            Some((
+                "a transaction in the store is recorded as needing recovery, so every clean, undo, and purge on this account refuses until it is resolved",
+                "stop mutation and inspect the listed transaction and the store; what is staged stays in the trash, and 'degu trash list' still reads it; 'degu init' cannot clear this, and removing the store abandons every transaction recorded in it",
+            ))
+        } else if holds(TransactionStanding::HoldsEntry) {
+            Some((
+                "a staged entry failed verification and is quarantined, so degu will neither restore nor purge it; other cleans and undos keep working",
+                "inspect the listed trash entry before acting on it by hand, since it could not be verified against what was staged; select other entries with 'degu trash purge --entry', because a full purge stops at this one",
+            ))
+        } else {
+            None
+        };
+        if let (true, Some((reason, remediation))) = (self.status.is_ready(), verdict) {
+            self.status = ReadinessStatus::RecoveryRequired;
+            self.reason = Some(reason);
+            self.remediation = Some(remediation);
+        }
+        self
+    }
+
     fn from_readiness(readiness: CurrentEuidAuthorityReadiness) -> Self {
         Self::from_selected_authority(
             readiness.mode(),
@@ -132,6 +236,8 @@ impl DoctorReport {
             backend: Some(backend_name(backend)),
             reason,
             remediation,
+            store_transactions: Vec::new(),
+            store_read_error: None,
             mutated: false,
         }
     }
@@ -178,16 +284,17 @@ impl DoctorReport {
             backend: None,
             reason: Some(classification.reason),
             remediation: Some(classification.remediation),
+            store_transactions: Vec::new(),
+            store_read_error: None,
             mutated: false,
         }
     }
 }
 
 pub(crate) fn run(json: bool) -> Result<()> {
-    let report = match check_current_euid_authority_readiness() {
-        Ok(readiness) => DoctorReport::from_readiness(readiness),
+    let report = match inspect_euid_authority() {
         Err(error @ StoreActivationError::NoAuthority { .. }) => no_authority_report(&error),
-        Err(error) => DoctorReport::failed(&error),
+        inspection => DoctorReport::of_inspection(inspection),
     };
     finish_report(&report, print_report(&report, json))
 }
@@ -287,6 +394,31 @@ fn render_human(report: &DoctorReport) -> String {
             "\nReason          {}",
             escape_terminal_text(reason)
         ));
+    }
+    if let Some(error) = &report.store_read_error {
+        output.push_str(&format!(
+            "\nStore read      {}",
+            escape_terminal_text(error)
+        ));
+    }
+    if !report.store_transactions.is_empty() {
+        output.push_str("\n\nTransactions");
+        for transaction in &report.store_transactions {
+            let state = serde_json::to_value(transaction.state)
+                .ok()
+                .and_then(|state| state.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let entry = transaction
+                .entry
+                .as_deref()
+                .map(|entry| format!("  {}", escape_terminal_text(entry)))
+                .unwrap_or_default();
+            output.push_str(&format!(
+                "\n  {} {state}{entry}\n    {}",
+                transaction.id,
+                transaction.human_standing()
+            ));
+        }
     }
     if let Some(remediation) = report.remediation {
         output.push_str(&format!(
@@ -637,11 +769,206 @@ mod tests {
                 "self_managed_path",
                 "status",
                 "store_path",
+                "store_read_error",
                 "store_state_home",
+                "store_transactions",
                 "system_path",
                 "witness_path",
             ]
         );
+    }
+
+    fn ready_report() -> DoctorReport {
+        DoctorReport::from_selected_authority(
+            ActivationAuthorityMode::SelfManaged,
+            &path(),
+            CertifiedLocalBackend::Ext4,
+            StoreActivationKind::NeverActivated,
+            None,
+        )
+    }
+
+    fn transaction(state: TransactionState, standing: TransactionStanding) -> StandingTransaction {
+        StandingTransaction {
+            id: degu_core::seal::wal::TransactionId([0xab; 16]),
+            state,
+            standing,
+            entry: Some("0001-pip".into()),
+        }
+    }
+
+    fn inspected(
+        transactions: Result<Vec<StandingTransaction>, WalRoomError>,
+    ) -> Result<CurrentEuidInspection, StoreActivationError> {
+        Ok(CurrentEuidInspection {
+            readiness: CurrentEuidAuthorityReadiness::for_integration_test(
+                ActivationAuthorityMode::SelfManaged,
+                path(),
+                CertifiedLocalBackend::Ext4,
+                StoreActivationKind::Activated,
+                Some(path()),
+            ),
+            transactions,
+        })
+    }
+
+    // The path `run` takes, end to end but for the account: what the inspection found
+    // about the store has to arrive in the report, verdict and list both.
+    #[test]
+    fn inspection_reaches_report() {
+        let report = DoctorReport::of_inspection(inspected(Ok(vec![blocked()])));
+        assert_eq!(report.status, ReadinessStatus::RecoveryRequired);
+        assert_eq!(report.store_transactions.len(), 1);
+        let report = DoctorReport::of_inspection(inspected(Err(WalRoomError::Io(
+            std::io::Error::from_raw_os_error(libc::EIO),
+        ))));
+        assert_eq!(report.status, ReadinessStatus::Uncertain);
+        assert!(report.store_read_error.is_some());
+        let report = DoctorReport::of_inspection(Err(StoreActivationError::NotResumable));
+        assert_eq!(report.status, ReadinessStatus::RecoveryRequired);
+    }
+
+    fn blocked() -> StandingTransaction {
+        transaction(
+            TransactionState::RecoveryRequired,
+            TransactionStanding::BlocksStore,
+        )
+    }
+
+    fn held() -> StandingTransaction {
+        transaction(
+            TransactionState::Quarantined,
+            TransactionStanding::HoldsEntry,
+        )
+    }
+
+    #[test]
+    fn blocked_store_not_ready() {
+        let report = ready_report().with_transactions(Ok(vec![blocked()]));
+        assert_eq!(report.status, ReadinessStatus::RecoveryRequired);
+        assert!(!report.status.is_ready());
+        assert!(
+            report
+                .reason
+                .unwrap()
+                .contains("every clean, undo, and purge")
+        );
+        let human = render_human(&report);
+        assert!(
+            human.contains("Setup status    recovery_required"),
+            "{human}"
+        );
+        assert!(human.contains(&"ab".repeat(16)), "{human}");
+        assert!(human.contains("recovery_required  0001-pip"), "{human}");
+        assert!(
+            human.contains("blocks every clean, undo, and purge"),
+            "{human}"
+        );
+    }
+
+    // One stuck entry and a blocked store want different things from the reader,
+    // so the same status must not come with the same words.
+    #[test]
+    fn held_entry_differs() {
+        let report = ready_report().with_transactions(Ok(vec![held()]));
+        assert_eq!(report.status, ReadinessStatus::RecoveryRequired);
+        let reason = report.reason.unwrap();
+        assert!(
+            reason.contains("other cleans and undos keep working"),
+            "{reason}"
+        );
+        assert!(!reason.contains("every clean"), "{reason}");
+        let human = render_human(&report);
+        assert!(human.contains("quarantined  0001-pip"), "{human}");
+        assert!(
+            human.contains("the rest of the store keeps working"),
+            "{human}"
+        );
+        assert!(!human.contains("blocks every"), "{human}");
+    }
+
+    // A store that is blocked outranks an entry that is held, whichever came first.
+    #[test]
+    fn blocked_outranks_held() {
+        for transactions in [vec![held(), blocked()], vec![blocked(), held()]] {
+            let report = ready_report().with_transactions(Ok(transactions));
+            assert!(
+                report
+                    .reason
+                    .unwrap()
+                    .contains("every clean, undo, and purge")
+            );
+            assert_eq!(report.store_transactions.len(), 2);
+        }
+    }
+
+    // Part way through is what a running clean looks like too, so it is reported
+    // and does not take readiness away.
+    #[test]
+    fn unsettled_stays_ready() {
+        let report = ready_report().with_transactions(Ok(vec![transaction(
+            TransactionState::StagedUnverified,
+            TransactionStanding::Unsettled,
+        )]));
+        assert_eq!(report.status, ReadinessStatus::Ready);
+        assert!(report.reason.is_none());
+        let human = render_human(&report);
+        assert!(human.contains("staged_unverified"), "{human}");
+        assert!(human.contains("running or interrupted"), "{human}");
+    }
+
+    #[test]
+    fn empty_store_stays_ready() {
+        let report = ready_report().with_transactions(Ok(Vec::new()));
+        assert_eq!(report.status, ReadinessStatus::Ready);
+        assert!(!render_human(&report).contains("Transactions"));
+    }
+
+    #[test]
+    fn unreadable_store_uncertain() {
+        let report = ready_report().with_transactions(Err(WalRoomError::Io(
+            std::io::Error::from_raw_os_error(libc::EIO),
+        )));
+        assert_eq!(report.status, ReadinessStatus::Uncertain);
+        assert!(
+            report
+                .store_read_error
+                .as_deref()
+                .unwrap()
+                .contains("could not be read")
+        );
+        assert!(render_human(&report).contains("Store read"));
+    }
+
+    // Trouble with the authority itself comes first; the transactions never hide it.
+    #[test]
+    fn authority_trouble_keeps_verdict() {
+        let lost = DoctorReport::from_selected_authority(
+            ActivationAuthorityMode::SelfManaged,
+            &path(),
+            CertifiedLocalBackend::Ext4,
+            StoreActivationKind::Lost,
+            None,
+        );
+        let reason = lost.reason;
+        let report = lost.with_transactions(Ok(vec![held()]));
+        assert_eq!(report.reason, reason);
+        assert_eq!(report.store_transactions.len(), 1);
+    }
+
+    #[test]
+    fn transaction_json_names() {
+        let report = ready_report().with_transactions(Ok(vec![blocked(), held()]));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["schema_version"], 4);
+        assert_eq!(json["status"], "recovery_required");
+        let listed = &json["store_transactions"];
+        assert_eq!(listed[0]["id"], "ab".repeat(16));
+        assert_eq!(listed[0]["state"], "recovery_required");
+        assert_eq!(listed[0]["standing"], "blocks_store");
+        assert_eq!(listed[0]["entry"], "0001-pip");
+        assert_eq!(listed[1]["state"], "quarantined");
+        assert_eq!(listed[1]["standing"], "holds_entry");
     }
 
     #[test]

@@ -161,13 +161,28 @@ pub type FindingFacts = (Recovery, Ownership, Option<Hazard>);
 pub enum Confidence {
     Verified,
     Unverified,
+    /// A redirected root whose layout matches its tool. That is weak evidence, enough
+    /// to offer the location for review and not enough to plan it by default, so it
+    /// reads as unverified to anything outside.
+    #[serde(rename = "unverified")]
+    LayoutMatched,
+}
+
+/// What a redirected root carries to speak for its location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectEvidence {
+    None,
+    /// A valid `CACHEDIR.TAG`, which a tool or the user wrote to say what this is.
+    CachedirTag,
+    /// A layout that matches the tool's, as far as the layout check looks.
+    ToolLayout,
 }
 
 /// Evidence used by core to derive a finding's confidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindingSource {
     WellKnownRoot,
-    RedirectRoot { has_valid_cachedir_tag: bool },
+    RedirectRoot { evidence: RedirectEvidence },
     ProjectRoot,
 }
 
@@ -250,5 +265,19 @@ impl Finding {
 
     pub fn disposition(&self) -> &Disposition {
         &self.disposition
+    }
+
+    /// Whether what is at this path is not only this account's to remove: a shared
+    /// or foreign-writable directory, or one holding credentials or mixed tool state.
+    pub fn has_authority_constraint(&self) -> bool {
+        self.disposition.reason.as_deref().is_some_and(|reason| {
+            [
+                crate::safety::MIXED_STATE_AI_TOOL_REASON,
+                crate::safety::PROTECTED_CREDENTIAL_REASON,
+                crate::safety::SHARED_WRITABLE_REASON,
+                crate::safety::UNTRUSTED_PARENT_REASON,
+            ]
+            .contains(&reason)
+        })
     }
 }

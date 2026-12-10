@@ -7,7 +7,7 @@ use degu_core::authority::TransactionState;
 use degu_core::backend::HeldTreePolicyAssessmentOutcome;
 use degu_core::ecosystem::DetectCtx;
 use degu_core::finding::Finding;
-use degu_core::oplog::{ObjectIdentity, OpOutcome};
+use degu_core::oplog::{ObjectIdentity, OpOutcome, OpRecord};
 use degu_core::seal::wal::{ProductionAssociation, StagingLocator, TransactionId};
 use degu_core::staging::{
     ForwardFailureDisposition, ForwardStagingRequest, ReadyStagingEngine,
@@ -395,7 +395,11 @@ pub(super) fn execute(
             recovery_blocked: false,
         },
         Err((reason, disposition)) => {
-            let blocked = disposition == ForwardFailureDisposition::RecoveryBlocked;
+            let blocked = matches!(
+                disposition,
+                ForwardFailureDisposition::RecoveryBlocked
+                    | ForwardFailureDisposition::AwaitingRoom
+            );
             let quarantined =
                 disposition == ForwardFailureDisposition::Terminal(TransactionState::Quarantined);
             // Never remove a claim while recovery is blocked or quarantined.
@@ -432,6 +436,35 @@ pub(super) fn execute(
             classified_failure(finding, entry_for_report, reason, disposition)
         }
     }
+}
+
+struct SealedRecord<'a> {
+    finding: &'a Finding,
+    policy: &'a PreparedPolicy,
+    entry: &'a Path,
+    reclamation_id: &'a str,
+    identity: ObjectIdentity,
+    restore_parent: ObjectIdentity,
+}
+
+/// The log's record of a sealed stage, in the spelling the WAL projects. A finding
+/// keeps the spelling discovery reached it by, which differs when a cache directory
+/// is a symlink, as it often is on a machine with a small home. Undo compares these
+/// literally to tell a sealed entry from a legacy one, so a record in the finding's
+/// spelling reads as a group it refuses to touch.
+fn sealed_record(request: SealedRecord<'_>) -> OpRecord {
+    trash_record(TrashRecord {
+        finding: request.finding,
+        path: &request.policy.canonical_source,
+        trash_entry: Some(request.entry.to_path_buf()),
+        reclamation_id: Some(request.reclamation_id.to_owned()),
+        expected_identity: Some(request.identity),
+        destination_parent: Some(request.restore_parent),
+        moved_by_path: false,
+        object_handle: None,
+        parent_handle: None,
+        outcome: OpOutcome::Ok,
+    })
 }
 
 fn execute_reserved(
@@ -580,7 +613,50 @@ fn execute_reserved(
         Err(error)
             if error.disposition()
                 == ForwardFailureDisposition::Terminal(TransactionState::VerifiedCommitted) => {}
+        // Each of these leaves the object at its source with its modes put back, and
+        // the reader can act on that; the transaction and stage only help someone
+        // chasing a real fault.
+        Err(error)
+            if degu_core::room::ran_out_of_room(&error)
+                && matches!(
+                    error.disposition(),
+                    ForwardFailureDisposition::NotStarted
+                        | ForwardFailureDisposition::Terminal(
+                            TransactionState::RolledBack | TransactionState::Restored
+                        )
+                ) =>
+        {
+            return Err((
+                format!(
+                    "no room for its log and sidecar, so it stays where it was: {}",
+                    root_cause(&error)
+                ),
+                error.disposition(),
+            ));
+        }
         Err(error) => {
+            // The move has happened and only its check is left, so the listing can
+            // already say where this came from. The log may have no room for it
+            // either; the session that finishes the check writes it then.
+            if error.disposition() == ForwardFailureDisposition::AwaitingRoom {
+                let record = held.destination_identity().map(|identity| {
+                    sealed_record(SealedRecord {
+                        finding,
+                        policy,
+                        entry: &entry,
+                        reclamation_id: &run.reclamation_id,
+                        identity,
+                        restore_parent,
+                    })
+                });
+                if let Err(error) = record.and_then(|record| run.log.append(&record)) {
+                    tracing::warn!(
+                        target: "degu",
+                        %error,
+                        "could not record an entry waiting on its check; the WAL remains authoritative"
+                    );
+                }
+            }
             return Err((
                 format!(
                     "sealed staging transaction {} failed during {}: {}",
@@ -628,16 +704,13 @@ fn execute_reserved(
         )
     })?;
     let reservation_cleanup_failure = held.release().err().map(|error| error.to_string());
-    let record = trash_record(TrashRecord {
+    let record = sealed_record(SealedRecord {
         finding,
-        trash_entry: Some(entry.clone()),
-        reclamation_id: Some(run.reclamation_id.clone()),
-        expected_identity: Some(current_identity),
-        destination_parent: Some(restore_parent),
-        moved_by_path: false,
-        object_handle: None,
-        parent_handle: None,
-        outcome: OpOutcome::Ok,
+        policy,
+        entry: &entry,
+        reclamation_id: &run.reclamation_id,
+        identity: current_identity,
+        restore_parent,
     });
     let jsonl_projection_failure = run.log.append(&record).err().map(|error| error.to_string());
     let purged = if let Some(request) = purge_request {
@@ -769,6 +842,11 @@ fn classified_failure(
         },
         ForwardFailureDisposition::RecoveryBlocked => ProductionOutcome {
             execution: CleanExecution::recovery_blocked(finding, entry, reason),
+            recovery_blocked: true,
+        },
+        // The transaction is still open, so no later item can start either.
+        ForwardFailureDisposition::AwaitingRoom => ProductionOutcome {
+            execution: CleanExecution::awaiting_room(finding, entry, reason),
             recovery_blocked: true,
         },
         ForwardFailureDisposition::NotStarted | ForwardFailureDisposition::Terminal(_) => {
@@ -988,6 +1066,30 @@ mod tests {
         assert!(!atomic.contains("deferred"), "{atomic}");
         assert!(!state.join("degu/trash").exists());
         assert!(!state.join("degu/sealed-staging").exists());
+    }
+
+    #[test]
+    fn awaiting_room_outcome() {
+        // It stops the batch and keeps the entry like a blocked recovery, but it
+        // asks nothing of a person, and the WAL can still restore it.
+        let finding = super::super::tests::finding_for_test(PathBuf::from("/cache"), 1, 1);
+        let entry = PathBuf::from("/trash/0001-cache");
+        let outcome = classified_failure(
+            &finding,
+            Some(entry.clone()),
+            "Quota exceeded (os error 122)".into(),
+            ForwardFailureDisposition::AwaitingRoom,
+        );
+        assert!(outcome.recovery_blocked);
+        assert_eq!(outcome.execution.state_label(), "awaiting_room");
+        assert_eq!(outcome.execution.trash_entry(), Some(entry.as_path()));
+        assert!(!outcome.execution.requires_manual_recovery());
+        assert!(outcome.execution.failed());
+        assert!(outcome.execution.staged_under_seal_authority());
+        assert_eq!(
+            outcome.execution.restore_authority(),
+            super::super::execution::RestoreAuthority::SealWal
+        );
     }
 
     #[test]

@@ -233,7 +233,28 @@ pub(crate) struct HeldTreeLimits {
     /// Maximum aggregate ordinary regular-file xattr value bytes read during
     /// one traversal/proof pass.
     pub max_xattr_bytes: u64,
+    /// What a check holding the whole tree in memory may use, at the rates below.
+    /// `None` leaves only the limits above, for every walk that has scratch files
+    /// to spill to or that must not refuse for memory.
+    pub max_resident_bytes: Option<u64>,
 }
+
+/// Each entry's fixed cost across a whole in-memory check and the deletion that
+/// follows it: its manifest record, its fresh observation, its place in the deletion
+/// order, and the vectors' growth. A counting allocator found up to 1.4 KiB at the
+/// sizes where a vector has just doubled; the rest is allocator overhead it leaves
+/// out, and a margin, because what is measured is not a proof of the worst.
+pub(crate) const RESIDENT_ENTRY_BYTES: u64 = 1664;
+/// The manifest's path and the second walk's, and a third for building them.
+const RESIDENT_PATH_COPIES: u64 = 3;
+/// The manifest's target and the second walk's, and a third for the two reads that
+/// each one is compared against.
+const RESIDENT_TARGET_COPIES: u64 = 3;
+/// A directory's records beyond the ones every entry has: its place in the walk,
+/// the two indexes, and the maps comparing it with its recorded seal.
+const RESIDENT_DIRECTORY_BYTES: u64 = 512;
+/// A directory's path appears in each of those as well.
+const RESIDENT_DIRECTORY_PATH_COPIES: u64 = 8;
 
 /// Deepest manifest path the record protocol admits.
 ///
@@ -254,6 +275,7 @@ impl Default for HeldTreeLimits {
             max_manifest_bytes: 64 * 1024 * 1024,
             max_content_bytes: None,
             max_xattr_bytes: 1024 * 1024 * 1024,
+            max_resident_bytes: None,
         }
     }
 }
@@ -265,6 +287,7 @@ pub(crate) enum HeldTreeLimit {
     PathBytes,
     ManifestBytes,
     ContentBytes,
+    ResidentBytes,
 }
 
 #[derive(Debug)]
@@ -901,6 +924,131 @@ pub(crate) struct HeldTreeInventory {
     directories: Vec<DirectoryEvidence>,
     root: HeldDirectory,
     manifest: Vec<ManifestEntry>,
+}
+
+/// A verified inventory and what removing it needs, allocated before the claim.
+#[derive(Debug)]
+pub(crate) struct ResidentPurge {
+    tree: HeldTreeInventory,
+    /// Indexes into the manifest, deepest first, without the root.
+    order: Vec<usize>,
+    /// How many of each hard-link group's names this purge has removed.
+    group_unlinked: BTreeMap<NodeIdentity, u64>,
+}
+
+impl ResidentPurge {
+    pub(crate) fn root_strong_identity(&self) -> StrongObjectIdentity {
+        self.tree.root_strong_identity()
+    }
+
+    /// Removes that exact tree using root-relative transient directory descriptors.
+    /// Every entry is revalidated (including content, one-link policy, ownership,
+    /// type, mode and strong incarnation) immediately before it goes. Directories
+    /// are removed in bounded postorder, symlinks are never followed, and the
+    /// retained trash parent is synced only after the exact root name has been
+    /// removed.
+    #[allow(clippy::disallowed_methods)] // this method is the verified fd-relative deletion engine
+    pub(crate) fn purge_postorder<E>(
+        self,
+        mut record_progress: impl FnMut(u64, &Path) -> Result<(), E>,
+    ) -> Result<u64, HeldTreePurgeError<E>> {
+        let Self {
+            tree,
+            order,
+            mut group_unlinked,
+        } = self;
+        tree.verify_root_binding()?;
+        let mut content_budget = Budget::new(tree.limits, tree.manifest_schema);
+        let mut removed = 0_u64;
+        // See `reconcile_group_alias_drift`: a group's remaining aliases are
+        // predicted from what this purge has already unlinked.
+        for expected in order.iter().map(|index| &tree.manifest[*index]) {
+            #[cfg(test)]
+            if PURGE_FAIL_AFTER_REMOVALS.with(|limit| limit.get() == Some(removed)) {
+                return Err(io_error(&expected.path, rustix::io::Errno::IO).into());
+            }
+            let parent_path = expected.path.parent().unwrap_or_else(|| Path::new(""));
+            let name = expected
+                .path
+                .file_name()
+                .ok_or(HeldTreeError::InvalidRoot)?;
+            let reopened = tree.reopen_directory(parent_path)?;
+            let parent = reopened.held();
+            let before = with_fd(parent, |fd| inspect_at(fd, name, &expected.path))?;
+            require_owner(
+                &expected.path,
+                before.uid,
+                rustix::process::geteuid().as_raw(),
+            )?;
+            require_boundary(&expected.path, tree.backend, tree.mount_id, &before)?;
+            let content = inspect_content_at(
+                parent,
+                name,
+                &expected.path,
+                &before,
+                &mut content_budget,
+                tree.manifest_schema,
+            )?;
+            let mut actual = before.into_manifest(expected.path.clone(), content);
+            let already_unlinked = group_unlinked.get(&expected.identity).copied().unwrap_or(0);
+            reconcile_group_alias_drift(expected, &mut actual, already_unlinked)?;
+            if &actual != expected {
+                return Err(HeldTreeError::IdentityChanged(expected.path.clone()).into());
+            }
+            let flags = if expected.identity.kind == NodeKind::Directory {
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            retry_interrupted(|| with_fd(parent, |fd| rustix::fs::unlinkat(fd, name, flags)))
+                .map_err(|error| io_error(&expected.path, error))?;
+            drop(reopened);
+            note_group_alias_unlinked(&mut group_unlinked, expected);
+            removed = removed.checked_add(1).ok_or(HeldTreeError::Limit {
+                kind: HeldTreeLimit::Entries,
+                limit: tree.limits.max_entries,
+            })?;
+            record_progress(removed, &expected.path).map_err(HeldTreePurgeError::Journal)?;
+        }
+
+        // Child removal changes directory timestamps, which the manifest does not
+        // hold, and nothing else about the root. Recheck the name and retained root
+        // FD against the record immediately before the final rmdir, as every other
+        // entry was just checked.
+        let expected_root = tree
+            .manifest
+            .iter()
+            .find(|entry| entry.path.as_os_str().is_empty())
+            .ok_or(HeldTreeError::InvalidRoot)?;
+        let named_root = with_fd(&tree.parent, |fd| {
+            inspect_at(fd, &tree.root_name, Path::new(""))
+        })?;
+        let held_root = inspect_held(&tree.root.held, Path::new(""))?;
+        require_same_identity(Path::new(""), tree.root_identity, named_root.identity)?;
+        require_same_identity(Path::new(""), tree.root_identity, held_root.identity)?;
+        if &held_root.into_manifest(PathBuf::new(), expected_root.content.clone()) != expected_root
+        {
+            return Err(HeldTreeError::IdentityChanged(PathBuf::new()).into());
+        }
+        retry_interrupted(|| {
+            with_fd(&tree.parent, |fd| {
+                rustix::fs::unlinkat(fd, &tree.root_name, AtFlags::REMOVEDIR)
+            })
+        })
+        .map_err(|error| io_error(Path::new(""), error))?;
+        removed = removed.checked_add(1).ok_or(HeldTreeError::Limit {
+            kind: HeldTreeLimit::Entries,
+            limit: tree.limits.max_entries,
+        })?;
+        record_progress(removed, Path::new("")).map_err(HeldTreePurgeError::Journal)?;
+        #[cfg(test)]
+        if PURGE_FAIL_PARENT_FSYNC.with(std::cell::Cell::get) {
+            return Err(io_error(Path::new(""), rustix::io::Errno::IO).into());
+        }
+        retry_interrupted(|| with_fd(&tree.parent, |fd| rustix::fs::fsync(fd)))
+            .map_err(|error| io_error(Path::new(""), error))?;
+        Ok(removed)
+    }
 }
 
 /// Fixed-size commitment to the exact post-seal manifest expected from a
@@ -1930,6 +2078,7 @@ fn read_v2_children_with_sink<M: V2Traversal, E>(
         }
         walked.budget.add_path(M::path(&result), depth)?;
         if child.is_some() {
+            walked.budget.charge_resident_directory(&path)?;
             walked.budget.add_directory();
             walked.budget.directory_path_bytes = walked
                 .budget
@@ -2625,6 +2774,15 @@ impl PendingV3Finalizer {
 }
 
 impl HardlinkTopologyFold {
+    /// A fold that has already counted the wrong number of links for one file.
+    #[cfg(test)]
+    pub(crate) fn miscounted() -> Self {
+        Self {
+            first_count_failure: Some((PathBuf::from("linked"), true)),
+            ..Self::new()
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             current: None,
@@ -4172,112 +4330,32 @@ impl HeldTreeInventory {
         )
     }
 
-    /// Consumes the freshly verified inventory and removes that exact tree using
-    /// root-relative transient directory descriptors. Every non-directory is
-    /// revalidated (including content, one-link policy, ownership, type and strong
-    /// incarnation) immediately before unlink. Directories are removed in
-    /// bounded postorder, symlinks are never followed, and the retained trash
-    /// parent is synced only after the exact root name has been removed.
-    #[allow(clippy::disallowed_methods)] // this method is the verified fd-relative deletion engine
-    pub(crate) fn purge_postorder<E>(
-        self,
-        mut record_progress: impl FnMut(u64, &Path) -> Result<(), E>,
-    ) -> Result<u64, HeldTreePurgeError<E>> {
-        self.verify_root_binding()?;
-        let mut entries = self
-            .manifest
-            .iter()
-            .filter(|entry| !entry.path.as_os_str().is_empty())
+    /// Allocates up front what removing this tree needs in proportion to it. A
+    /// process that runs out of memory here has claimed nothing and deleted nothing,
+    /// which it could not say halfway through the removal.
+    pub(crate) fn into_resident_purge(self) -> ResidentPurge {
+        let mut order = (0..self.manifest.len())
+            .filter(|index| !self.manifest[*index].path.as_os_str().is_empty())
             .collect::<Vec<_>>();
-        entries.sort_unstable_by(|left, right| {
+        order.sort_unstable_by(|left, right| {
+            let (left, right) = (&self.manifest[*left].path, &self.manifest[*right].path);
             right
-                .path
                 .components()
                 .count()
-                .cmp(&left.path.components().count())
-                .then_with(|| right.path.cmp(&left.path))
+                .cmp(&left.components().count())
+                .then_with(|| right.cmp(left))
         });
-        let mut content_budget = Budget::new(self.limits, self.manifest_schema);
-        let mut removed = 0_u64;
-        // See `reconcile_group_alias_drift`: a group's remaining aliases are
-        // predicted from what this purge has already unlinked.
-        let mut group_unlinked: BTreeMap<NodeIdentity, u64> = BTreeMap::new();
-        for expected in entries {
-            #[cfg(test)]
-            if PURGE_FAIL_AFTER_REMOVALS.with(|limit| limit.get() == Some(removed)) {
-                return Err(io_error(&expected.path, rustix::io::Errno::IO).into());
+        let mut group_unlinked = BTreeMap::new();
+        for entry in &self.manifest {
+            if matches!(entry.content, ContentProof::Regular { nlink, .. } if nlink > 1) {
+                group_unlinked.insert(entry.identity, 0);
             }
-            let parent_path = expected.path.parent().unwrap_or_else(|| Path::new(""));
-            let name = expected
-                .path
-                .file_name()
-                .ok_or(HeldTreeError::InvalidRoot)?;
-            let reopened = self.reopen_directory(parent_path)?;
-            let parent = reopened.held();
-            let before = with_fd(parent, |fd| inspect_at(fd, name, &expected.path))?;
-            require_owner(
-                &expected.path,
-                before.uid,
-                rustix::process::geteuid().as_raw(),
-            )?;
-            require_boundary(&expected.path, self.backend, self.mount_id, &before)?;
-            let content = inspect_content_at(
-                parent,
-                name,
-                &expected.path,
-                &before,
-                &mut content_budget,
-                self.manifest_schema,
-            )?;
-            let mut actual = before.into_manifest(expected.path.clone(), content);
-            let already_unlinked = group_unlinked.get(&expected.identity).copied().unwrap_or(0);
-            reconcile_group_alias_drift(expected, &mut actual, already_unlinked)?;
-            if &actual != expected {
-                return Err(HeldTreeError::IdentityChanged(expected.path.clone()).into());
-            }
-            let flags = if expected.identity.kind == NodeKind::Directory {
-                AtFlags::REMOVEDIR
-            } else {
-                AtFlags::empty()
-            };
-            retry_interrupted(|| with_fd(parent, |fd| rustix::fs::unlinkat(fd, name, flags)))
-                .map_err(|error| io_error(&expected.path, error))?;
-            drop(reopened);
-            note_group_alias_unlinked(&mut group_unlinked, expected);
-            removed = removed.checked_add(1).ok_or(HeldTreeError::Limit {
-                kind: HeldTreeLimit::Entries,
-                limit: self.limits.max_entries,
-            })?;
-            record_progress(removed, &expected.path).map_err(HeldTreePurgeError::Journal)?;
         }
-
-        // Child removal changes directory timestamps, but not the strong root
-        // incarnation committed by the authority. Recheck both the name and
-        // retained root FD immediately before the final rmdir.
-        let named_root = with_fd(&self.parent, |fd| {
-            inspect_at(fd, &self.root_name, Path::new(""))
-        })?;
-        let held_root = inspect_held(&self.root.held, Path::new(""))?;
-        require_same_identity(Path::new(""), self.root_identity, named_root.identity)?;
-        require_same_identity(Path::new(""), self.root_identity, held_root.identity)?;
-        retry_interrupted(|| {
-            with_fd(&self.parent, |fd| {
-                rustix::fs::unlinkat(fd, &self.root_name, AtFlags::REMOVEDIR)
-            })
-        })
-        .map_err(|error| io_error(Path::new(""), error))?;
-        removed = removed.checked_add(1).ok_or(HeldTreeError::Limit {
-            kind: HeldTreeLimit::Entries,
-            limit: self.limits.max_entries,
-        })?;
-        record_progress(removed, Path::new("")).map_err(HeldTreePurgeError::Journal)?;
-        #[cfg(test)]
-        if PURGE_FAIL_PARENT_FSYNC.with(std::cell::Cell::get) {
-            return Err(io_error(Path::new(""), rustix::io::Errno::IO).into());
+        ResidentPurge {
+            tree: self,
+            order,
+            group_unlinked,
         }
-        retry_interrupted(|| with_fd(&self.parent, |fd| rustix::fs::fsync(fd)))
-            .map_err(|error| io_error(Path::new(""), error))?;
-        Ok(removed)
     }
 
     /// Applies only the fixed minimal directory seals represented by this exact
@@ -4422,7 +4500,7 @@ impl HeldTreeInventory {
         // The resident manifest is already canonical and sorted. Retain only
         // one vector of fresh observations; cloning the whole baseline into a
         // second path map would double path and symlink-target memory.
-        let mut actual = Vec::new();
+        let mut actual = Vec::with_capacity(self.manifest.len());
         let mut budget = Budget::new(self.limits, self.manifest_schema);
         let reopened_root = self.reopen_directory(Path::new(""))?;
         let root = inspect_held(reopened_root.held(), Path::new(""))?;
@@ -4468,6 +4546,7 @@ impl HeldTreeInventory {
                     };
                 budget.add_path(&value.path, directory.depth.saturating_add(1))?;
                 if value.identity.kind == NodeKind::Directory {
+                    budget.charge_resident_directory(&value.path)?;
                     budget.add_directory();
                 }
                 actual.push(value);
@@ -5229,6 +5308,7 @@ fn inspect_symlink_content(
 ) -> Result<ContentProof, HeldTreeError> {
     let target = read_stable_symlink_target(parent, name, path, before)?;
     budget.add_content(target.len() as u64)?;
+    budget.charge_resident((target.len() as u64).saturating_mul(RESIDENT_TARGET_COPIES))?;
     Ok(ContentProof::Symlink { target })
 }
 
@@ -5376,7 +5456,13 @@ fn acl_evidence<Fd: rustix::fd::AsFd>(fd: &Fd) -> Evidence {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn collect_fd_xattr_names<Fd: rustix::fd::AsFd>(fd: &Fd) -> CollectedXattrs {
     collect_xattr_names(|buffer| {
-        rustix::fs::flistxattr(fd.as_fd(), buffer).map_err(io::Error::from)
+        // rustix answers an empty buffer with zero, not with the size.
+        if buffer.is_empty() {
+            rustix::fs::flistxattr_query(fd.as_fd())
+        } else {
+            rustix::fs::flistxattr(fd.as_fd(), buffer)
+        }
+        .map_err(io::Error::from)
     })
 }
 
@@ -5440,6 +5526,9 @@ fn collect_xattr_names(mut list: impl FnMut(&mut [u8]) -> io::Result<usize>) -> 
 struct XattrReadBudget {
     remaining_bytes: u64,
     content_limit: u64,
+    /// One value is in memory at a time and goes once it is hashed, so it costs
+    /// nothing later, but it has to fit on top of everything held by then.
+    resident_room: Option<u64>,
 }
 
 impl XattrReadBudget {
@@ -5447,6 +5536,7 @@ impl XattrReadBudget {
         Self {
             remaining_bytes,
             content_limit,
+            resident_room: None,
         }
     }
 
@@ -5554,6 +5644,14 @@ fn collect_regular_xattr_proof<Fd: rustix::fd::AsFd>(
     digest.update((names.len() as u64).to_be_bytes());
     let mut value_bytes = 0_u64;
     for name in &names {
+        if let Some(room) = budget.resident_room
+            && size_fd_xattr_value(fd.as_fd(), name, path)? > room
+        {
+            return Err(HeldTreeError::Limit {
+                kind: HeldTreeLimit::ResidentBytes,
+                limit: room,
+            });
+        }
         let value = read_fd_xattr_value(
             fd.as_fd(),
             name,
@@ -5587,7 +5685,7 @@ fn size_fd_xattr_value(
     let name = CString::new(name)
         .map_err(|_| HeldTreeError::NonDirectoryMetadataUnavailable(path.to_path_buf()))?;
     size_xattr_value(path, || {
-        rustix::fs::fgetxattr(fd, name.as_c_str(), &mut [] as &mut [u8]).map_err(io::Error::from)
+        rustix::fs::fgetxattr_query(fd, name.as_c_str()).map_err(io::Error::from)
     })
 }
 
@@ -5632,7 +5730,13 @@ fn read_fd_xattr_value(
     let name = CString::new(name)
         .map_err(|_| HeldTreeError::XattrsChangedDuringProof(path.to_path_buf()))?;
     read_xattr_value(path, maximum_value_bytes, content_limit, |buffer| {
-        rustix::fs::fgetxattr(fd, name.as_c_str(), buffer).map_err(io::Error::from)
+        // rustix answers an empty buffer with zero, not with the size.
+        if buffer.is_empty() {
+            rustix::fs::fgetxattr_query(fd, name.as_c_str())
+        } else {
+            rustix::fs::fgetxattr(fd, name.as_c_str(), buffer)
+        }
+        .map_err(io::Error::from)
     })
 }
 
@@ -5705,7 +5809,13 @@ fn require_symlink_metadata_admitted(
     let collected = collect_xattr_names(|buffer| {
         // The proc path names the symlink through the held parent FD, and
         // llistxattr inspects the link itself without following it.
-        rustix::fs::llistxattr(proc_path.as_c_str(), buffer).map_err(io::Error::from)
+        // rustix answers an empty buffer with zero, not with the size.
+        if buffer.is_empty() {
+            rustix::fs::llistxattr_query(proc_path.as_c_str())
+        } else {
+            rustix::fs::llistxattr(proc_path.as_c_str(), buffer)
+        }
+        .map_err(io::Error::from)
     });
     assess_symlink_xattrs(path, &collected)
 }
@@ -7122,6 +7232,10 @@ struct Budget {
     /// Ordinary regular-file xattr value bytes only. These remain bounded
     /// independently because values are materialized while proof hashes them.
     xattr_bytes: u64,
+    /// What this tree costs a whole in-memory check, so far. Every pass counts from
+    /// zero at the same rates: a pass is only allowed a tree whose whole check fits,
+    /// and the records an earlier pass holds cover no more than that tree.
+    resident_bytes: u64,
 }
 
 impl Budget {
@@ -7142,7 +7256,24 @@ impl Budget {
             content_bytes: 0,
             payload_bytes: 0,
             xattr_bytes: 0,
+            resident_bytes: 0,
         }
+    }
+
+    fn charge_resident(&mut self, bytes: u64) -> Result<(), HeldTreeError> {
+        self.resident_bytes = self.resident_bytes.saturating_add(bytes);
+        match self.limits.max_resident_bytes {
+            Some(limit) => check(self.resident_bytes, limit, HeldTreeLimit::ResidentBytes),
+            None => Ok(()),
+        }
+    }
+
+    fn charge_resident_directory(&mut self, path: &Path) -> Result<(), HeldTreeError> {
+        let path_len = path.as_os_str().as_bytes().len() as u64;
+        self.charge_resident(
+            RESIDENT_DIRECTORY_BYTES
+                .saturating_add(path_len.saturating_mul(RESIDENT_DIRECTORY_PATH_COPIES)),
+        )
     }
 
     fn add_path(&mut self, path: &Path, depth: u32) -> Result<(), HeldTreeError> {
@@ -7172,6 +7303,9 @@ impl Budget {
             self.manifest_bytes,
             self.limits.max_manifest_bytes,
             HeldTreeLimit::ManifestBytes,
+        )?;
+        self.charge_resident(
+            RESIDENT_ENTRY_BYTES.saturating_add(path_len.saturating_mul(RESIDENT_PATH_COPIES)),
         )
     }
 
@@ -7180,7 +7314,13 @@ impl Budget {
     }
 
     fn xattr_read_budget(&self) -> XattrReadBudget {
-        XattrReadBudget::new(self.remaining_xattr_bytes(), self.limits.max_xattr_bytes)
+        let mut budget =
+            XattrReadBudget::new(self.remaining_xattr_bytes(), self.limits.max_xattr_bytes);
+        budget.resident_room = self
+            .limits
+            .max_resident_bytes
+            .map(|limit| limit.saturating_sub(self.resident_bytes));
+        budget
     }
 
     fn add_content(&mut self, bytes: u64) -> Result<(), HeldTreeError> {

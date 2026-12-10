@@ -36,6 +36,9 @@ pub(crate) struct UndoReport {
     pub(crate) log_failures: Vec<UndoLogFailure>,
     pub(crate) gone: Vec<UndoEntry>,
     pub(crate) ambiguous: Vec<UndoAmbiguousEntry>,
+    /// An undo got far enough that the next session has to finish it, and has no
+    /// room to yet. Every other command waits behind it until then.
+    pub(crate) awaiting_room: bool,
 }
 
 impl UndoReport {
@@ -47,6 +50,7 @@ impl UndoReport {
             log_failures: Vec::new(),
             gone: Vec::new(),
             ambiguous: Vec::new(),
+            awaiting_room: false,
         }
     }
 

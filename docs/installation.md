@@ -39,7 +39,7 @@ The fixed system leaf is `/var/lib/degu/store-activation/<uid>` on Linux and `/p
 
 At runtime degu authenticates both candidates. Existing activation evidence wins over an empty peer; two evidence-bearing roots block as `split_authority`; an unsafe or uncertain system candidate never falls back to self. Every mutating lifecycle session retains the selected and peer locks. The first supported mutation records the exact WAL store; later XDG drift cannot select a new empty store.
 
-`doctor ready` includes selector, activation-record, and recorded-store inspection. A lost or corrupt store reports `recovery_required`; provisioning cannot clear it. The full contract is in [Operational safety](safety.md#sealed-staging-account-readiness).
+`doctor ready` includes selector, activation-record, and recorded-store inspection, and the transactions that store holds. A lost or corrupt store reports `recovery_required`, and so does a store holding a transaction that blocks it or an entry that was quarantined, which the report tells apart; provisioning clears none of them. The full contract is in [Operational safety](safety.md#sealed-staging-account-readiness).
 
 ## Install with Cargo
 

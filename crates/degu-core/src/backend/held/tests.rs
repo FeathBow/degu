@@ -379,6 +379,93 @@ fn admitted_xattr_sizes_use_an_independent_aggregate_budget() {
     }
 }
 
+/// The rates `Budget` charges, worked out again from the tree on disk.
+fn resident_cost(root: &Path) -> u64 {
+    fn visit(root: &Path, directory: &Path, total: &mut u64) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(root).unwrap().as_os_str().len() as u64;
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            *total += RESIDENT_ENTRY_BYTES + relative * RESIDENT_PATH_COPIES;
+            if meta.is_dir() {
+                *total += RESIDENT_DIRECTORY_BYTES + relative * RESIDENT_DIRECTORY_PATH_COPIES;
+                visit(root, &path, total);
+            } else if meta.is_symlink() {
+                let target = std::fs::read_link(&path).unwrap().as_os_str().len() as u64;
+                *total += target * RESIDENT_TARGET_COPIES;
+            }
+        }
+    }
+    let mut total = RESIDENT_ENTRY_BYTES;
+    visit(root, root, &mut total);
+    total
+}
+
+fn resident_within(bytes: u64) -> HeldTreeLimits {
+    HeldTreeLimits {
+        max_resident_bytes: Some(bytes),
+        ..HeldTreeLimits::default()
+    }
+}
+
+fn hit_resident_limit<T>(result: Result<T, HeldTreeError>) -> bool {
+    matches!(
+        result,
+        Err(HeldTreeError::Limit {
+            kind: HeldTreeLimit::ResidentBytes,
+            ..
+        })
+    )
+}
+
+#[test]
+fn resident_limit_binds() {
+    let (temp, root) = setup_tree();
+    std::os::unix::fs::symlink("a-rather-longer-target", root.join("a/long")).unwrap();
+    let cost = resident_cost(&root);
+    collect(&temp, vec![], resident_within(cost)).unwrap();
+    assert!(hit_resident_limit(collect(
+        &temp,
+        vec![],
+        resident_within(cost - 1)
+    )));
+}
+
+#[test]
+fn rewalk_resident_limit() {
+    // A tree can grow between the two walks, and the second is held to the same
+    // limit, because it builds a record for everything it finds.
+    let (temp, root) = setup_tree();
+    let cost = resident_cost(&root);
+    let mut tree = collect(&temp, vec![], resident_within(cost)).unwrap();
+    tree.rewalk_structure().unwrap();
+    // It counts the same tree the same way, directories and link targets included.
+    tree.limits.max_resident_bytes = Some(cost - 1);
+    assert!(hit_resident_limit(tree.rewalk_structure()));
+    tree.limits.max_resident_bytes = Some(cost);
+    std::fs::write(root.join("grew"), b"x").unwrap();
+    assert!(hit_resident_limit(tree.rewalk_structure()));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::disallowed_methods)] // removing part of its own test tree
+#[test]
+fn xattr_needs_room() {
+    // One value at a time is in memory, read just before the file is counted, so
+    // with the file last the room left is exactly the file's own charge.
+    let (temp, root) = setup_tree();
+    std::fs::remove_dir(root.join("a/b")).unwrap();
+    let value = vec![b'v'; 3000];
+    set_test_xattr_value(&root.join("a/file"), &value);
+    let cost = resident_cost(&root);
+    assert!(hit_resident_limit(collect(
+        &temp,
+        vec![],
+        resident_within(cost)
+    )));
+    collect(&temp, vec![], resident_within(cost + value.len() as u64)).unwrap();
+}
+
 #[test]
 fn unknown_acl_and_xattr_evidence_are_unavailable_not_present() {
     for facts in [

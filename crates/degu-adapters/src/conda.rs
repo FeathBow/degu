@@ -1,4 +1,6 @@
-use degu_core::ecosystem::{DetectCtx, Ecosystem, Relocation, Root, RootOutcome, ScanOutcome};
+use degu_core::ecosystem::{
+    CleanupHint, DetectCtx, Ecosystem, Relocation, Root, RootOutcome, ScanOutcome,
+};
 use degu_core::finding::{
     FindingCandidate, FindingFacts, FindingKind, Hazard, Ownership, Recovery, RegenCost,
 };
@@ -178,6 +180,14 @@ fn package_candidate(
 }
 
 impl Ecosystem for Conda {
+    fn cleanup_hint(&self) -> Option<CleanupHint> {
+        Some(CleanupHint {
+            command: "conda clean --tarballs --index-cache",
+            covers: FindingKind::PackageCache,
+            effect: "it leaves unpacked packages, so environments keep working",
+        })
+    }
+
     fn id(&self) -> &'static str {
         ECOSYSTEM_ID
     }

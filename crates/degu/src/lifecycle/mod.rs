@@ -5,6 +5,7 @@ mod failure;
 mod identity;
 mod journal;
 mod mount;
+mod projection;
 mod purge;
 mod reconcile;
 mod records;
@@ -96,7 +97,13 @@ impl Lifecycle {
     }
 
     fn lock_with_forward_clean(self, forward_clean: bool) -> Result<MutationSession> {
-        let mutation_lock = storage::acquire_mutation_lock(&self.ctx)?;
+        let mutation_lock = storage::acquire_mutation_lock(&self.ctx).map_err(|error| {
+            if error.chain().any(degu_core::room::ran_out_of_room) {
+                error.context("no room to start, so nothing was moved or deleted")
+            } else {
+                error
+            }
+        })?;
         let trash_root_locks = storage::lock_trash_roots(&self.ctx)?;
         let (sealed_staging, unsupported_legacy_lease) =
             match storage::sealed_staging_store_for_mutation(&self.ctx)? {
@@ -128,12 +135,19 @@ impl Lifecycle {
                         .recover_startup(report, |_, metadata| {
                             mount::metadata_anchors(&recovery_home, metadata)
                         })
-                .with_context(|| {
-                    format!(
+                        .map_err(|error| {
+                            if degu_core::room::ran_out_of_room(&error) {
+                                return anyhow::Error::new(WaitingForRoom {
+                                    store: store_path.clone(),
+                                    cause: failure::root_cause(&error),
+                                });
+                            }
+                            anyhow::Error::new(error).context(format!(
                         "sealed-staging startup recovery did not reach a safe terminal state in {}",
                         store_path.display()
-                    )
-                })?;
+                    ))
+                        })?;
+                    projection::repair_committed(&self.ctx, &ready.production_entries());
                     (Some(ready), None)
                 }
                 MutationStoreActivation::UnsupportedNeverActivated(lease) => (None, Some(lease)),
@@ -148,6 +162,18 @@ impl Lifecycle {
             _unsupported_legacy_lease: unsupported_legacy_lease,
         })
     }
+}
+
+/// A session could not start because an operation before it still has to finish,
+/// and has no room to. Its transaction and stage would only make this harder to read.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "an earlier operation is still waiting for room to finish in {}, so this one did not start: {cause}",
+    store.display()
+)]
+pub(crate) struct WaitingForRoom {
+    store: PathBuf,
+    cause: String,
 }
 
 pub(crate) struct MutationSession {
@@ -517,6 +543,30 @@ impl MutationSession {
             {
                 SealedPurgeOutcome::RetainedUnsupported(format!(
                     "retained and remains undoable because permanent purge is unsupported: {}",
+                    failure::root_cause(&error)
+                ))
+            }
+            Err(error)
+                if matches!(
+                    error.disposition(),
+                    degu_core::staging::VerifiedPurgeFailureDisposition::NotStarted
+                ) && error.is_disk_full() =>
+            {
+                SealedPurgeOutcome::Blocked(format!(
+                    "no room to check the entry before deleting it, on disk or in memory, so nothing was deleted and it stays in the trash; free some space and purge again: {}",
+                    failure::root_cause(&error)
+                ))
+            }
+            // Admission writes no intent until it has room to, so an entry refused
+            // here has not begun to be deleted.
+            Err(error)
+                if matches!(
+                    error.disposition(),
+                    degu_core::staging::VerifiedPurgeFailureDisposition::NotStarted
+                ) && degu_core::room::ran_out_of_room(&error) =>
+            {
+                SealedPurgeOutcome::Blocked(format!(
+                    "no room to record the purge in its log, so nothing was deleted and it stays in the trash; free some space and purge again: {}",
                     failure::root_cause(&error)
                 ))
             }

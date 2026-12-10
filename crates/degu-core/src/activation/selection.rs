@@ -90,6 +90,26 @@ pub struct CurrentEuidAuthorityReadiness {
 }
 
 impl CurrentEuidAuthorityReadiness {
+    /// A readiness answer for a test of what a caller does with one. Readiness has
+    /// no other public constructor, because it speaks for the real account.
+    #[cfg(feature = "integration-test-anchor")]
+    #[doc(hidden)]
+    pub fn for_integration_test(
+        mode: ActivationAuthorityMode,
+        path: PathBuf,
+        backend: CertifiedLocalBackend,
+        activation: StoreActivationKind,
+        store: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            mode,
+            path,
+            backend: ActivationAnchorBackend::certified_local(backend),
+            activation,
+            store,
+        }
+    }
+
     pub fn mode(&self) -> ActivationAuthorityMode {
         self.mode
     }
@@ -112,6 +132,13 @@ impl CurrentEuidAuthorityReadiness {
     pub fn activation(&self) -> StoreActivationKind {
         self.activation
     }
+}
+
+/// [`inspect_euid_authority`]'s answer.
+pub struct CurrentEuidInspection {
+    pub readiness: CurrentEuidAuthorityReadiness,
+    pub transactions:
+        Result<Vec<crate::seal::wal::StandingTransaction>, crate::seal::wal::WalRoomError>,
 }
 
 pub(super) struct AuthorityCandidate {
@@ -344,10 +371,6 @@ fn select_authority_pair_with(
     }
 }
 
-pub(super) fn select_current_euid_authority() -> Result<AuthoritySelection, StoreActivationError> {
-    select_current_euid_authority_with(AnchorAccess::Exclusive)
-}
-
 fn select_current_euid_authority_with(
     access: AnchorAccess,
 ) -> Result<AuthoritySelection, StoreActivationError> {
@@ -570,9 +593,30 @@ where
 /// Reports the platform authority this account really has, which is what
 /// `doctor` is for, so it reads the account database and ignores the
 /// mutation-only test seam.
-pub fn check_current_euid_authority_readiness()
--> Result<CurrentEuidAuthorityReadiness, StoreActivationError> {
-    readiness_from(select_current_euid_authority()?)
+/// How an inspection opens the anchor. Named so that a test holding the anchor
+/// through a mutation session asks with exactly what `degu doctor` asks with.
+pub(super) const INSPECTION_ACCESS: AnchorAccess = AnchorAccess::ReadOnly;
+
+/// What the account's authority selector answers, and what its store holds.
+///
+/// `degu doctor` asks this. It is read-only all the way down, so it neither waits
+/// on a clean nor makes one see the anchor as busy, and a store that cannot be read
+/// is reported beside the readiness rather than instead of it.
+pub fn inspect_euid_authority() -> Result<CurrentEuidInspection, StoreActivationError> {
+    inspection_from(select_current_euid_authority_with(INSPECTION_ACCESS)?)
+}
+
+pub(super) fn inspection_from(
+    selection: AuthoritySelection,
+) -> Result<CurrentEuidInspection, StoreActivationError> {
+    let transactions = match &selection.selected.state {
+        StoreActivationState::Activated(activated) => activated.store.standing_transactions(),
+        _ => Ok(Vec::new()),
+    };
+    Ok(CurrentEuidInspection {
+        readiness: readiness_from(selection)?,
+        transactions,
+    })
 }
 
 /// The same question, asked about the anchor a mutation would open.

@@ -26,6 +26,7 @@ use std::sync::Arc;
 mod allowance;
 mod permission_ledger;
 mod room;
+mod standing;
 pub use allowance::AllowanceError;
 pub use allowance::{
     BeginProjection, StagingShape, TreeProjection, TreeShape, project_begin, project_tree,
@@ -34,6 +35,8 @@ pub use permission_ledger::PermissionWorkload;
 use permission_ledger::{PermissionLedger, PhaseTally, SealCoverage};
 pub(crate) use room::room_in;
 pub use room::{WalRoom, WalRoomError};
+pub(crate) use standing::standing_in;
+pub use standing::{StandingTransaction, TransactionStanding};
 
 const MAGIC: &[u8; 4] = b"DSWL";
 const VERSION: u16 = 13;

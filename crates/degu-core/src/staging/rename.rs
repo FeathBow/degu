@@ -1163,6 +1163,12 @@ pub(crate) fn execute_prepared_rename<'a>(
             hook();
         }
     });
+    // The tree changing between the rename and its check, for a CLI test: the only
+    // way the binary reaches quarantine. The feature cannot be built for release.
+    #[cfg(feature = "integration-test-anchor")]
+    if let Some(path) = std::env::var_os("DEGU_INTEGRATION_TEST_WRITE_AFTER_RENAME") {
+        std::fs::write(path, b"drift").expect("the test names a writable path");
+    }
     verify_post_rename(&binding).map_err(StagingRenameError::AppliedButUnverified)?;
     sync_parent(&binding.source_parent, "source").map_err(|source| {
         StagingRenameError::ParentSync {

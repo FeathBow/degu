@@ -14,6 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 mod disk_full;
+mod standing;
 
 struct Fixture {
     _temp: tempfile::TempDir,

@@ -175,14 +175,10 @@ fn confirm_execution(prepared: &PreparedClean, expiry: &ExpiryPlan) -> Result<bo
     {
         return Ok(false);
     }
-    let permanent = permanent_deletion_planned(prepared, expiry);
-    if permanent
-        && !prepared.settings.yes
-        && !confirm_permanent_delete(prepared.settings.ui.colors)?
-    {
-        return Ok(false);
+    if prepared.settings.yes || !permanent_deletion_planned(prepared, expiry) {
+        return Ok(true);
     }
-    Ok(true)
+    confirm_permanent_delete(prepared.settings.ui.colors)
 }
 
 fn permanent_deletion_planned(prepared: &PreparedClean, expiry: &ExpiryPlan) -> bool {

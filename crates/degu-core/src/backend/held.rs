@@ -5385,7 +5385,13 @@ fn acl_evidence<Fd: rustix::fd::AsFd>(fd: &Fd) -> Evidence {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn collect_fd_xattr_names<Fd: rustix::fd::AsFd>(fd: &Fd) -> CollectedXattrs {
     collect_xattr_names(|buffer| {
-        rustix::fs::flistxattr(fd.as_fd(), buffer).map_err(io::Error::from)
+        // rustix answers an empty buffer with zero, not with the size.
+        if buffer.is_empty() {
+            rustix::fs::flistxattr_query(fd.as_fd())
+        } else {
+            rustix::fs::flistxattr(fd.as_fd(), buffer)
+        }
+        .map_err(io::Error::from)
     })
 }
 
@@ -5596,7 +5602,7 @@ fn size_fd_xattr_value(
     let name = CString::new(name)
         .map_err(|_| HeldTreeError::NonDirectoryMetadataUnavailable(path.to_path_buf()))?;
     size_xattr_value(path, || {
-        rustix::fs::fgetxattr(fd, name.as_c_str(), &mut [] as &mut [u8]).map_err(io::Error::from)
+        rustix::fs::fgetxattr_query(fd, name.as_c_str()).map_err(io::Error::from)
     })
 }
 
@@ -5641,7 +5647,13 @@ fn read_fd_xattr_value(
     let name = CString::new(name)
         .map_err(|_| HeldTreeError::XattrsChangedDuringProof(path.to_path_buf()))?;
     read_xattr_value(path, maximum_value_bytes, content_limit, |buffer| {
-        rustix::fs::fgetxattr(fd, name.as_c_str(), buffer).map_err(io::Error::from)
+        // rustix answers an empty buffer with zero, not with the size.
+        if buffer.is_empty() {
+            rustix::fs::fgetxattr_query(fd, name.as_c_str())
+        } else {
+            rustix::fs::fgetxattr(fd, name.as_c_str(), buffer)
+        }
+        .map_err(io::Error::from)
     })
 }
 
@@ -5714,7 +5726,13 @@ fn require_symlink_metadata_admitted(
     let collected = collect_xattr_names(|buffer| {
         // The proc path names the symlink through the held parent FD, and
         // llistxattr inspects the link itself without following it.
-        rustix::fs::llistxattr(proc_path.as_c_str(), buffer).map_err(io::Error::from)
+        // rustix answers an empty buffer with zero, not with the size.
+        if buffer.is_empty() {
+            rustix::fs::llistxattr_query(proc_path.as_c_str())
+        } else {
+            rustix::fs::llistxattr(proc_path.as_c_str(), buffer)
+        }
+        .map_err(io::Error::from)
     });
     assess_symlink_xattrs(path, &collected)
 }

@@ -115,7 +115,7 @@ fn log_group_is_newer(
     let (Some(log_group), Some(sealed_group)) = (log_group, sealed_group) else {
         return false;
     };
-    if log_group == sealed_group || log_group == format!("{sealed_group}-path") {
+    if log_group == sealed_group || log_group == super::stage::path_group_beside(sealed_group) {
         return false;
     }
     let appended = |group: &str, by_path: bool| {

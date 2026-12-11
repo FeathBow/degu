@@ -63,7 +63,7 @@ pub(super) struct ProductionOutcome {
 pub(super) fn batch_preflight(
     ctx: &DetectCtx,
     plan: &CapturedCleanPlan,
-    session_by_path: bool,
+    routes: &super::route::PlanRoutes,
 ) -> Option<Vec<CleanExecution>> {
     // How many items before this one reserve in each trash root, so each is
     // asked about the sequence it will take once they have.
@@ -72,7 +72,7 @@ pub(super) fn batch_preflight(
         plan.items_with_identities()
             .enumerate()
             .find_map(|(index, (finding, identity))| {
-                let preflight = if session_by_path || super::source_cannot_seal(finding.path()) {
+                let preflight = if routes.of(index) != super::StageRoute::Sealed {
                     preflight_by_path(ctx, finding, &mut ahead)
                 } else {
                     preflight_item(ctx, finding, identity, &mut ahead)

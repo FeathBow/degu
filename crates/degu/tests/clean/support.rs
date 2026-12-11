@@ -140,9 +140,7 @@ pub(super) fn assert_mechanism_line(stdout: &str, state: &tempfile::TempDir, pur
             .any(|trash_dir| stdout.contains(&format!(" to {trash_dir} ")))
     );
     if purge {
-        assert!(stdout.contains(
-            "sealed, staged, and permanently deleted through exact object-bound authority; not restorable."
-        ));
+        assert!(stdout.contains("staged and permanently deleted; not restorable."));
         assert!(!stdout.contains("restorable with degu undo"));
     } else {
         assert!(stdout.contains("restorable with degu undo"));

@@ -60,6 +60,11 @@ fn claimed_lifecycle_round_trips() {
     assert!(!cache.exists());
     let staged = state.path().join("degu/trash/0001-pip");
     assert_eq!(std::fs::metadata(&staged).unwrap().ino(), inode);
+    // Legacy Clean's lines are the ones written before the by-path route existed,
+    // and the fixtures that stand for old records rely on that shape.
+    let log = std::fs::read_to_string(state.path().join("degu/ops.jsonl")).unwrap();
+    assert!(log.contains("\"action\":\"trash\""), "{log}");
+    assert!(!log.contains("\"moved_by_path\":true"), "{log}");
 
     degu(home.path(), state.path(), &["undo"]);
     assert!(!staged.exists());
@@ -1092,6 +1097,21 @@ impl Mixed {
     }
 
     fn output(&self, by_path: &Path, args: &[&str]) -> Output {
+        self.command(by_path, args).arg("--json").output().unwrap()
+    }
+
+    /// What a clean says before it runs, in the form a person reads.
+    fn said(&self, by_path: &Path, args: &[&str]) -> String {
+        let output = self.command(by_path, args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn command(&self, by_path: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("degu"));
         command
             .env_clear()
@@ -1103,12 +1123,11 @@ impl Mixed {
             .env("DEGU_INTEGRATION_TEST_ANCHOR", &self.anchor)
             .env(CANNOT_SEAL, by_path)
             .env(FILE_HANDLES, "1")
-            .args(args)
-            .arg("--json");
+            .args(args);
         if let Some(level) = self.no_handles {
             command.env(NO_HANDLES, level);
         }
-        command.output().unwrap()
+        command
     }
 
     fn ops(&self) -> PathBuf {
@@ -1149,6 +1168,53 @@ fn mixed_clean_restores_both() {
     assert_eq!(second.len(), 1, "{second:?}");
     assert!(sealed.join("blob.bin").is_file());
     assert!(by_path.join("blob.bin").is_file());
+}
+
+/// The plan's sentence promises the seal's guarantees for what is sealed and for
+/// nothing else. It used to follow the session, so a plan with a location moved by
+/// path said legacy cleanup could not delete it, and a purge of one claimed
+/// object-bound authority.
+#[test]
+fn plan_sentence_follows_routes() {
+    let Some(account) = Mixed::new() else {
+        return;
+    };
+    const SEALED_ONLY: &str = "Legacy path-based cleanup cannot delete it.";
+    const SEALED_PART: &str = "Legacy path-based cleanup cannot delete the sealed locations.";
+    let by_path = account.seed("go-build");
+    account.seed("pip");
+
+    let said = account.said(&by_path, &["clean", "--yes", "--only", "pip"]);
+    assert!(said.contains(SEALED_ONLY), "{said}");
+
+    account.seed("pip");
+    let args = ["clean", "--yes", "--only", "pip", "--only", "go-build"];
+    let said = account.said(&by_path, &args);
+    assert!(said.contains(SEALED_PART), "{said}");
+    assert!(!said.contains(SEALED_ONLY), "{said}");
+
+    account.seed("go-build");
+    let said = account.said(&by_path, &["clean", "--yes", "--only", "go-build"]);
+    assert!(said.contains("restorable with degu undo"), "{said}");
+    assert!(!said.contains("Legacy path-based cleanup"), "{said}");
+
+    account.seed("go-build");
+    let args = ["clean", "--purge", "--yes", "--only", "go-build"];
+    let said = account.said(&by_path, &args);
+    assert!(
+        said.contains("staged and permanently deleted; not restorable."),
+        "{said}"
+    );
+    assert!(!said.contains("object-bound"), "{said}");
+
+    account.seed("pip");
+    let said = account.said(&by_path, &["clean", "--purge", "--yes", "--only", "pip"]);
+    assert!(
+        said.contains(
+            "sealed, staged, and permanently deleted through exact object-bound authority"
+        ),
+        "{said}"
+    );
 }
 
 /// Undo restores the newest group whichever authority holds it. Going to the WAL

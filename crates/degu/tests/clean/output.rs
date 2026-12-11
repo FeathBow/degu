@@ -158,9 +158,7 @@ fn clean_purge_rejects_generic_permanent_confirmation_as_non_success() {
     assert!(cache.exists());
     assert!(!state.path().join("degu/trash").exists());
     let transcript = String::from_utf8(out.stdout).unwrap();
-    assert!(transcript.contains(
-        "Sealed, staged, and permanently deleted through exact object-bound authority; not restorable."
-    ));
+    assert!(transcript.contains("Staged and permanently deleted; not restorable."));
     assert!(
         transcript
             .contains("Canceled; nothing was cleaned, and this clean deleted nothing permanently.")

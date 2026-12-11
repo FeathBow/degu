@@ -81,30 +81,10 @@ fn cleanup_blocked(stages_by_path: bool) -> bool {
     // only whether the call failed let the review offer `c` in exactly the
     // state where running is impossible.
     let readiness = degu_core::activation::check_current_euid_mutation_readiness();
-    blocked_by(
+    crate::lifecycle::admission::blocked_by(
         readiness.as_ref().map(|readiness| readiness.activation()),
         stages_by_path,
     )
-}
-
-/// A missing authority is only a block where a mutation would need one: where this
-/// account moves everything by path, `c` runs what `degu clean` runs.
-fn blocked_by(
-    activation: Result<
-        degu_core::activation::StoreActivationKind,
-        &degu_core::activation::StoreActivationError,
-    >,
-    stages_by_path: bool,
-) -> bool {
-    use degu_core::activation::{StoreActivationError, StoreActivationKind};
-    match activation {
-        Ok(kind) => matches!(
-            kind,
-            StoreActivationKind::Lost | StoreActivationKind::CorruptOrReplaced
-        ),
-        Err(StoreActivationError::NoAuthority { .. }) => !stages_by_path,
-        Err(_) => true,
-    }
 }
 
 pub(crate) fn run(args: TuiArgs, ui: Ui) -> Result<()> {
@@ -210,32 +190,4 @@ fn resume(ui: Ui) -> Result<bool> {
         ui.prose("Answer y to go back to the review, or n to stop here.")
     )?;
     crate::commands::prompt::confirm_required("returning to the review requires a terminal")
-}
-
-#[cfg(test)]
-mod blocked_tests {
-    use super::blocked_by;
-    use degu_core::activation::{StoreActivationError, StoreActivationKind};
-
-    fn no_authority() -> StoreActivationError {
-        StoreActivationError::NoAuthority {
-            system: "/system".into(),
-            self_managed: "/self".into(),
-        }
-    }
-
-    #[test]
-    fn path_session_can_clean() {
-        assert!(!blocked_by(Err(&no_authority()), true));
-        assert!(blocked_by(Err(&no_authority()), false));
-    }
-
-    // Moving by path answers a missing authority and nothing else.
-    #[test]
-    fn other_failures_still_block() {
-        let lost = StoreActivationError::NotResumable;
-        assert!(blocked_by(Err(&lost), true));
-        assert!(blocked_by(Ok(StoreActivationKind::Lost), true));
-        assert!(!blocked_by(Ok(StoreActivationKind::Activated), false));
-    }
 }

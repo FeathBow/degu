@@ -212,9 +212,7 @@ impl DoctorReport {
             StoreActivationKind::Lost | StoreActivationKind::CorruptOrReplaced => (
                 ReadinessStatus::RecoveryRequired,
                 Some("the selected authority records no longer authenticate their exact store"),
-                Some(
-                    "stop mutation and investigate the recorded anchor and store; init or administrator setup cannot clear recovery state",
-                ),
+                Some(UNAUTHENTICATED_STORE_REMEDY),
             ),
             StoreActivationKind::NeverActivated
             | StoreActivationKind::Preparing
@@ -472,6 +470,9 @@ impl FailureClassification {
         }
     }
 }
+
+/// What to do about a store its authority records no longer authenticate.
+pub(crate) const UNAUTHENTICATED_STORE_REMEDY: &str = "stop mutation and investigate the recorded anchor and store; init or administrator setup cannot clear recovery state";
 
 /// What `doctor` would tell someone to do about this activation failure.
 ///

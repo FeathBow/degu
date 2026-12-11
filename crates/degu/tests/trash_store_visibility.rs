@@ -216,3 +216,85 @@ fn a_store_symlinked_to_the_recorded_one_does_not_make_a_listing_complete() {
         "the listing reached nothing, so nothing may have moved"
     );
 }
+
+/// Only a view of the whole account may call the trash empty. The warning above an
+/// empty listing says the view is partial, and an empty-trash line under it would
+/// take that back.
+#[test]
+fn an_incomplete_listing_never_calls_the_trash_empty() {
+    let Some(fixture) = Sealed::new() else { return };
+    let said = |state: &Path, args: &[&str]| {
+        let out = fixture.run(state, args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Nothing is activated yet, so this environment sees all there is.
+    assert!(said(fixture.state.path(), &["trash", "list"]).contains("Trash is empty."));
+    fixture.stage();
+
+    let listed = said(fixture.elsewhere.path(), &["trash", "list"]);
+    assert!(!listed.contains("Trash is empty."), "{listed}");
+    assert!(listed.contains("does not show"), "{listed}");
+    let purged = said(fixture.elsewhere.path(), &["trash", "purge", "--yes"]);
+    assert!(!purged.contains("Trash is empty."), "{purged}");
+    assert_eq!(fixture.staged_entries(), 1);
+}
+
+/// A preview of a clean this account cannot run says so in both forms. The JSON
+/// report carried the reason alone, and the text ended on the plan.
+#[test]
+fn a_preview_names_the_account_refusal_in_text_and_json() {
+    let Some(fixture) = Sealed::new() else { return };
+    let preview = |json: bool| {
+        let mut args = vec!["clean", "--dry-run"];
+        if json {
+            args.push("--json");
+        }
+        let out = fixture.run(fixture.state.path(), &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // A healthy account is not refused, so the line below is about the damage.
+    assert!(!preview(false).contains("cannot run this clean"));
+    fixture.stage();
+    std::fs::create_dir_all(&fixture.cache).unwrap();
+    std::fs::write(fixture.cache.join("blob.bin"), vec![7u8; 64 * 1024]).unwrap();
+    fixture.harden();
+    assert!(!preview(false).contains("cannot run this clean"));
+
+    // The authority still records a store, and the store is no longer where it says.
+    std::fs::rename(
+        fixture.state.path().join("degu/sealed-staging"),
+        fixture.state.path().join("degu/moved-aside"),
+    )
+    .unwrap();
+
+    let json: serde_json::Value = serde_json::from_str(&preview(true)).unwrap();
+    let reason = json["wal_room"]["unavailable"]
+        .as_str()
+        .expect("the JSON preview names why the room is unavailable");
+    let text = preview(false);
+    assert!(
+        text.contains("This account cannot run this clean"),
+        "{text}"
+    );
+    assert!(text.contains(reason), "{reason}\n{text}");
+    assert!(
+        text.contains("Would move"),
+        "the plan is still shown: {text}"
+    );
+    let refused = fixture.run(fixture.state.path(), &["clean", "--yes"]);
+    assert!(
+        !refused.status.success(),
+        "the clean it describes is refused"
+    );
+    assert!(fixture.cache.exists());
+}

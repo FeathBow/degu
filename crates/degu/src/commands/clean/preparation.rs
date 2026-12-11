@@ -40,6 +40,9 @@ pub(super) struct PreparedClean {
     /// Present only for dry-run previews: the room the seal WAL leaves for new
     /// staging, measured without a lease, or why it could not be.
     pub(super) wal_room: Option<std::result::Result<degu_core::seal::wal::WalRoom, String>>,
+    /// Present only for dry-run previews, and only when this account could not run
+    /// the clean being previewed. Read from the same look as `wal_room`.
+    pub(super) account_refusal: Option<crate::lifecycle::admission::Refusal>,
     pub(super) exclusions: CleanExclusions,
     pub(super) scan_status: ScanStatus,
     /// Protected-cause regions the completeness gate consulted and skipped;
@@ -231,8 +234,11 @@ pub(super) fn prepare(args: CleanArgs, ui: Ui) -> Result<PreparedClean> {
         request.scope.include_review(),
     )?;
     let (planned, unrepresentable) = partition_representable(planned);
-    let mut staging_preflight = request.settings.dry_run.then(|| {
-        let route = crate::lifecycle::account_route(&ctx);
+    let route = request
+        .settings
+        .dry_run
+        .then(|| crate::lifecycle::account_route(&ctx));
+    let mut staging_preflight = route.as_ref().map(|route| {
         planned
             .iter()
             .map(|finding| {
@@ -240,16 +246,19 @@ pub(super) fn prepare(args: CleanArgs, ui: Ui) -> Result<PreparedClean> {
                     finding,
                     request.settings.purge,
                     request.scope.has_paths(),
-                    &route,
+                    route,
                 )
             })
             .collect::<Vec<_>>()
             .into_boxed_slice()
     });
-    let wal_room = request
-        .settings
-        .dry_run
-        .then(|| degu_core::activation::current_euid_wal_room().map_err(|error| error.to_string()));
+    let room = route
+        .as_ref()
+        .map(|route| (degu_core::activation::current_euid_wal_room(), route));
+    let account_refusal = room.as_ref().and_then(|(room, route)| {
+        crate::lifecycle::admission::preview_refusal(room, route.stages_by_path())
+    });
+    let wal_room = room.map(|(room, _)| room.map_err(|error| error.to_string()));
     if let (Some(assessments), Some(Ok(room))) = (staging_preflight.as_deref_mut(), &wal_room) {
         super::preview::apply_wal_room(
             assessments,
@@ -286,6 +295,7 @@ pub(super) fn prepare(args: CleanArgs, ui: Ui) -> Result<PreparedClean> {
         plan,
         staging_preflight,
         wal_room,
+        account_refusal,
         exclusions,
         scan_status,
         protected_regions_excluded,

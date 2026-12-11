@@ -216,6 +216,7 @@ fn print_preview_next(prepared: &PreparedClean) -> Result<()> {
             scope: &prepared.scope,
             planned: prepared.preview_tree_policy_assessed().len(),
             direct_purge_requested: prepared.settings.purge,
+            account_refused: prepared.account_refusal.is_some(),
         }),
         home: Some(&prepared.ctx.home),
     })

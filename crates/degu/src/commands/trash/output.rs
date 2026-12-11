@@ -90,8 +90,22 @@ fn representable_row(row: &TrashEntry) -> Option<TrashJsonRow<'_>> {
     })
 }
 
-pub(super) fn print_human(rows: &[TrashEntry], home: &Path, ui: Ui) -> Result<()> {
+pub(super) fn print_human(
+    rows: &[TrashEntry],
+    coverage: crate::lifecycle::StoreCoverage,
+    home: &Path,
+    ui: Ui,
+) -> Result<()> {
+    if rows.is_empty() {
+        return stdoutln!("{}", empty_text(coverage));
+    }
     stdoutln!("{}", render_human(rows, RenderOptions { home, ui }))
+}
+
+/// What a listing or a purge with nothing to show says. Only a view of the whole
+/// account may call the trash empty.
+pub(super) fn empty_text(coverage: crate::lifecycle::StoreCoverage) -> &'static str {
+    coverage.unverified_empty().unwrap_or(TRASH_IS_EMPTY)
 }
 
 pub(super) fn print_outcomes(rows: &[TrashEntry], ui: Ui) -> Result<()> {

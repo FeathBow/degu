@@ -779,6 +779,19 @@ impl StoreCoverage {
             ),
         }
     }
+
+    /// What a view with no rows may say instead of calling the trash empty.
+    ///
+    /// Only a complete view can make that claim. The note above says why this one
+    /// is not complete, and an empty-trash line under it would take that back.
+    pub(crate) fn unverified_empty(self) -> Option<&'static str> {
+        match self {
+            Self::Complete => None,
+            Self::Elsewhere | Self::Unknown => Some(
+                "No staged entries were found in this listing; that does not show this account's trash is empty.",
+            ),
+        }
+    }
 }
 
 /// Asked of the anchor a mutation would open, which is the store staging reaches.

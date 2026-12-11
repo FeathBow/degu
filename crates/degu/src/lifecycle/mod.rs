@@ -1,3 +1,4 @@
+pub(crate) mod admission;
 mod claims;
 mod entries;
 mod expiry;

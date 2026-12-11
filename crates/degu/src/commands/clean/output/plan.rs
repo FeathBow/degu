@@ -14,6 +14,7 @@ mod exclusions;
 
 pub(in crate::commands::clean) fn print(prepared: &PreparedClean) -> Result<()> {
     print_dry_run_header(prepared)?;
+    print_account_refusal(prepared)?;
     let marked_totals = prepared.scan_status.is_lower_bound()
         && (!prepared.plan.items().is_empty() || !prepared.exclusions.policy_visible().is_empty());
     print_scan_incomplete_warning(
@@ -83,6 +84,27 @@ fn print_dry_run_header(prepared: &PreparedClean) -> Result<()> {
                 .stat("no changes will be made.")
         )
     )
+}
+
+/// Said before the plan: what follows is what a clean would do, and this account
+/// cannot run one. The JSON report carries the same reason as `wal_room.unavailable`.
+fn print_account_refusal(prepared: &PreparedClean) -> Result<()> {
+    let Some(refusal) = &prepared.account_refusal else {
+        return Ok(());
+    };
+    let ui = prepared.settings.ui;
+    stdoutln!(
+        "{}",
+        ui.toned_prose(
+            0,
+            &format!(
+                "This account cannot run this clean: {}.",
+                crate::presentation::escape_terminal_text(&refusal.reason)
+            ),
+            Tone::Review
+        )
+    )?;
+    stdoutln!("{}\n", ui.prose(&format!("First: {}.", refusal.remedy)))
 }
 
 /// Names what the scan could not inspect, and so what this plan leaves out. A plan

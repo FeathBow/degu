@@ -55,6 +55,9 @@ pub(crate) struct CleanPreviewState<'a> {
     pub(crate) scope: &'a CleanScope,
     pub(crate) planned: usize,
     pub(crate) direct_purge_requested: bool,
+    /// The preview already said this account cannot run the clean, and what to do
+    /// first. A clean command after that would send the reader into the refusal.
+    pub(crate) account_refused: bool,
 }
 
 pub(crate) struct CleanResultState {
@@ -234,7 +237,7 @@ fn scan_action(state: ScanState<'_>) -> Option<Action> {
 }
 
 fn clean_preview_action(state: CleanPreviewState<'_>) -> Option<Action> {
-    if state.planned == 0 {
+    if state.planned == 0 || state.account_refused {
         return None;
     }
     let scope = state.scope.clone();

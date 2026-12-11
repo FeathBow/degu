@@ -74,6 +74,7 @@ fn next_action_clean_preserves_safe_selection_without_purge_or_yes() {
         scope: &scope,
         planned: 1,
         direct_purge_requested: false,
+        account_refused: false,
     })))
     .unwrap();
 
@@ -81,6 +82,33 @@ fn next_action_clean_preserves_safe_selection_without_purge_or_yes() {
         line.as_str(),
         "degu clean --include-review --only pip --older-than 30 --min-size 4096 --top 2 --path 'cache path' -- 'work tree'"
     );
+}
+
+// The preview has just said this account cannot run the clean and what to do first.
+#[test]
+fn refused_preview_offers_no_clean() {
+    let scope = CleanScope {
+        filters: Filters {
+            roots: Vec::new(),
+            only: vec!["pip".to_string()],
+            older_than: None,
+            min_size: None,
+            top: None,
+        },
+        paths: Vec::new(),
+        include_review: false,
+        exact_review: false,
+    };
+    let next = |account_refused| {
+        line(terminal(Workflow::CleanPreview(CleanPreviewState {
+            scope: &scope,
+            planned: 1,
+            direct_purge_requested: false,
+            account_refused,
+        })))
+    };
+    assert_eq!(next(false).unwrap().as_str(), "degu clean --only pip");
+    assert!(next(true).is_none());
 }
 
 #[test]
@@ -200,6 +228,7 @@ fn next_action_marks_control_characters_as_an_unsafe_scope() {
             scope: &scope,
             planned: 1,
             direct_purge_requested: false,
+            account_refused: false,
         })))
         .resolution,
         Resolution::UnsafeScope

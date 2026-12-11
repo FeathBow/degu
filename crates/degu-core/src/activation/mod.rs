@@ -29,7 +29,7 @@ use crate::seal::wal::{
     ExclusiveFileLock, RecoveryLockError, StagingTransactionMetadata, StrongObjectIdentity,
     TransactionId,
 };
-use crate::staging::recovery::strong_identity_fd;
+use crate::staging::recovery::{VOLUME_NUMBER_BIT, persistent_identity_fd, strong_identity_fd};
 use crate::staging::{
     ReadyStagingEngine, SealedStagingEngine, StagingEngineError, StartupRecoveryAnchors,
     StartupRecoveryError, StartupRecoveryReport, StartupRecoverySummary,
@@ -264,6 +264,14 @@ pub enum StoreActivationError {
     #[error("authority claim is invalid or conflicts with activation evidence at {path}")]
     AuthorityClaimInvalid { path: PathBuf },
     #[error(
+        "the authority at {path} is the directory its claim records, but its device number is {current} and the claim records {recorded}"
+    )]
+    AuthorityRenumbered {
+        path: PathBuf,
+        recorded: u64,
+        current: u64,
+    },
+    #[error(
         "authority selected by the durable witness is missing (selected: {selected}; witness: {witness})"
     )]
     SelectedAuthorityLost { selected: PathBuf, witness: PathBuf },
@@ -321,10 +329,33 @@ struct AuthorityRoot {
     name: OsString,
     directory: OwnedFd,
     path: PathBuf,
+    /// What the kernel says now. It is compared only with another look taken
+    /// in this run.
     identity: StrongObjectIdentity,
+    /// What a new record says, and stays true at the next mount.
+    persistent: StrongObjectIdentity,
     backend: ActivationAnchorBackend,
     /// Held through every mutation session; `None` only for a read-only look.
     _lock: Option<ExclusiveFileLock>,
+}
+
+impl AuthorityRoot {
+    /// A record names this anchor by either identity: the persistent one, or
+    /// the kernel's, which is what a record written before the persistent one
+    /// existed holds.
+    fn is_named_by(&self, recorded: StrongObjectIdentity) -> bool {
+        recorded == self.persistent || recorded == self.identity
+    }
+
+    /// A record written with the kernel's device number names this directory
+    /// by inode and creation time, and the device number is no longer the one
+    /// it recorded.
+    fn was_renumbered_since(&self, recorded: StrongObjectIdentity) -> bool {
+        recorded.device() & VOLUME_NUMBER_BIT == 0
+            && recorded.inode() == self.identity.inode()
+            && recorded.incarnation() == self.identity.incarnation()
+            && recorded.device() != self.identity.device()
+    }
 }
 
 /// How an activation anchor is opened.
@@ -369,7 +400,9 @@ pub enum MutationStoreActivation {
 /// self-managed anchor's own path is outside the certified set: there no anchor
 /// was ever possible, so no store can have been activated through one.
 pub struct UnsupportedNeverActivatedLease {
-    _authorities: Option<AuthorityLease>,
+    /// Boxed so that a session holding no store is no larger than one that
+    /// holds one.
+    _authorities: Option<Box<AuthorityLease>>,
 }
 
 impl UnsupportedNeverActivatedLease {
@@ -451,10 +484,10 @@ where
                     }
                     Ok(MutationStoreActivation::UnsupportedNeverActivated(
                         UnsupportedNeverActivatedLease {
-                            _authorities: Some(AuthorityLease {
+                            _authorities: Some(Box::new(AuthorityLease {
                                 _selected: authority,
                                 _peer: peer.map(|candidate| candidate.authority),
-                            }),
+                            })),
                         },
                     ))
                 }
@@ -541,10 +574,10 @@ fn activate_or_resume_with_authorities(
             let record = PrepareRecord {
                 activation_id: claim.selection_id,
                 authority_locator: authority.path.clone(),
-                authority_identity: authority.identity,
+                authority_identity: authority.persistent,
                 authority_backend: authority.backend,
                 store_locator: desired_store.to_path_buf(),
-                store_identity: strong_identity_fd(store.directory_fd())
+                store_identity: persistent_identity_fd(store.directory_fd())
                     .map_err(|_| StoreActivationError::Identity)?,
                 store_backend: store.certified_backend(),
             };
@@ -735,10 +768,13 @@ fn classify_store_binding(
     store: &SealWalStore,
     prepare: &PrepareRecord,
 ) -> Result<bool, StoreActivationError> {
-    if store.certified_backend() != prepare.store_backend
-        || strong_identity_fd(store.directory_fd()).map_err(|_| StoreActivationError::Identity)?
-            != prepare.store_identity
-    {
+    let named = [persistent_identity_fd, strong_identity_fd]
+        .into_iter()
+        .map(|identity| identity(store.directory_fd()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StoreActivationError::Identity)?
+        .contains(&prepare.store_identity);
+    if store.certified_backend() != prepare.store_backend || !named {
         return Ok(false);
     }
     match store.revalidate_binding() {
@@ -784,7 +820,7 @@ fn classify_preparing(
     prepare: &PrepareRecord,
 ) -> Result<StoreActivationState, StoreActivationError> {
     if prepare.authority_locator != authority.path
-        || prepare.authority_identity != authority.identity
+        || !authority.is_named_by(prepare.authority_identity)
         || prepare.authority_backend != authority.backend
     {
         return Ok(StoreActivationState::CorruptOrReplaced);
@@ -807,7 +843,7 @@ fn validate_activated(
     active: ActiveRecord,
 ) -> Result<StoreActivationState, StoreActivationError> {
     if active.prepare.authority_locator != authority.path
-        || active.prepare.authority_identity != authority.identity
+        || !authority.is_named_by(active.prepare.authority_identity)
         || active.prepare.authority_backend != authority.backend
     {
         return Ok(StoreActivationState::CorruptOrReplaced);
@@ -1059,6 +1095,8 @@ fn open_activation_anchor_with(
     }
     validate_directory(&directory, authority_path).map_err(StoreActivationError::UnsafeAnchor)?;
     let identity = strong_identity_fd(&directory).map_err(|_| StoreActivationError::Identity)?;
+    let persistent =
+        persistent_identity_fd(&directory).map_err(|_| StoreActivationError::Identity)?;
     let backend = ActivationAnchorBackend::certified_local(
         crate::backend::certify_held_fd_backend(&directory)
             .map_err(StoreActivationError::Backend)?,
@@ -1101,6 +1139,7 @@ fn open_activation_anchor_with(
         directory,
         path: authority_path.to_path_buf(),
         identity,
+        persistent,
         backend,
         _lock: lock,
     })

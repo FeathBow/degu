@@ -275,7 +275,18 @@ fn claimed_authority_choice(
             witness: witness.to_path_buf(),
         });
     };
-    if selected.authority.identity != claim.selected_identity
+    if selected.authority.backend == claim.selected_backend
+        && selected
+            .authority
+            .was_renumbered_since(claim.selected_identity)
+    {
+        return Err(StoreActivationError::AuthorityRenumbered {
+            path: selected.authority.path.clone(),
+            recorded: claim.selected_identity.device(),
+            current: selected.authority.identity.device(),
+        });
+    }
+    if !selected.authority.is_named_by(claim.selected_identity)
         || selected.authority.backend != claim.selected_backend
         || !claim_matches_candidate_activation(selected, claim)?
     {
@@ -915,17 +926,23 @@ where
             id
         }
     };
-    let expected = AuthorityRecord {
+    // A new claim holds the persistent identity. One that is already there may
+    // hold the kernel's, and is then republished as it stands.
+    let claim_naming = |selected_identity| AuthorityRecord {
         selection_id,
         selected_locator: authority.path.clone(),
-        selected_identity: authority.identity,
+        selected_identity,
         selected_backend: authority.backend,
     };
-    if existing.is_some_and(|claim| claim != &expected) {
+    let Some(expected) = [authority.persistent, authority.identity]
+        .into_iter()
+        .map(claim_naming)
+        .find(|candidate| existing.is_none_or(|claim| claim == candidate))
+    else {
         return Err(StoreActivationError::AuthorityClaimInvalid {
             path: authority.path.clone(),
         });
-    }
+    };
     if let Some(peer) = peer
         && peer.claim.as_ref().is_some_and(|claim| claim != &expected)
     {

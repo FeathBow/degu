@@ -554,6 +554,15 @@ fn classify_error(error: &StoreActivationError) -> FailureClassification {
             failure.path = Some(path.clone());
             failure
         }
+        StoreActivationError::AuthorityRenumbered { path, .. } => {
+            let mut failure = FailureClassification::new(
+                ReadinessStatus::RecoveryRequired,
+                "the selected authority is the directory its claim records, by inode and creation time, but the filesystem's device number has changed since the claim was written",
+                "stop mutation and keep the records and the store, which are intact; this build cannot adopt a changed device number yet, so never reinitialize to get past it",
+            );
+            failure.path = Some(path.clone());
+            failure
+        }
         StoreActivationError::SelectedAuthorityLost { selected, witness } => {
             let mut failure = FailureClassification::new(
                 ReadinessStatus::RecoveryRequired,
@@ -1238,6 +1247,24 @@ mod tests {
             assert!(!output.contains("System path"));
             assert!(!output.contains("Self path"));
         }
+    }
+
+    /// A renumbered device is not a replaced anchor: the account still needs
+    /// recovery, and the reason says the records are intact and names no
+    /// reinitialisation as a way out.
+    #[test]
+    fn renumbered_device_is_reported() {
+        let report = DoctorReport::failed(&StoreActivationError::AuthorityRenumbered {
+            path: path(),
+            recorded: 16_777_230,
+            current: 16_777_232,
+        });
+        assert_eq!(report.status, ReadinessStatus::RecoveryRequired);
+        assert_eq!(report.path.as_deref(), Some(path().as_path()));
+        let output = render_human(&report);
+        assert!(output.contains("device number has changed"));
+        assert!(output.contains("never reinitialize"));
+        assert!(!output.contains("conflicts with the selected anchor"));
     }
 
     #[test]

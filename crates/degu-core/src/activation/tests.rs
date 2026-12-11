@@ -1705,3 +1705,128 @@ fn unclaimed_room_refused() {
         crate::seal::wal::WalRoom::empty()
     );
 }
+
+fn directory_fd(path: &Path) -> OwnedFd {
+    std::fs::File::open(path).unwrap().into()
+}
+
+/// Rewrites every identity in the records of an account activated on the
+/// system anchor, with the self-managed anchor as its witness. `renamed` gets
+/// the directory a record names and returns what the record is to say.
+fn rewrite_record_identities(
+    fixture: &SelectorFixture,
+    renamed: impl Fn(&Path) -> StrongObjectIdentity,
+) {
+    let anchor = &fixture.system.path;
+    for witness in [anchor, &fixture.self_managed.path] {
+        let path = witness.join(AUTHORITY_RECORD_NAME);
+        let mut claim = decode_authority(&std::fs::read(&path).unwrap()).unwrap();
+        claim.selected_identity = renamed(anchor);
+        std::fs::write(&path, encode_authority(&claim).unwrap()).unwrap();
+    }
+    let path = anchor.join(PREPARING_RECORD_NAME);
+    let mut prepare = decode_prepare(&std::fs::read(&path).unwrap()).unwrap();
+    prepare.authority_identity = renamed(anchor);
+    prepare.store_identity = renamed(&fixture.store);
+    std::fs::write(&path, encode_prepare(&prepare).unwrap()).unwrap();
+    let active = encode_active(&ActiveRecord { prepare }).unwrap();
+    std::fs::write(anchor.join(ACTIVE_RECORD_NAME), &active).unwrap();
+    std::fs::write(fixture.store.join(STORE_BINDING_NAME), &active).unwrap();
+}
+
+fn activate_fixture(fixture: &SelectorFixture) -> Result<(), StoreActivationError> {
+    let activated =
+        activate_authority_selection_with_probe(fixture.select()?, &fixture.store, |_| Ok(()))?;
+    assert!(matches!(activated, MutationStoreActivation::Activated(_)));
+    Ok(())
+}
+
+/// A new account's records hold the identity that survives a remount. On
+/// macOS that is not the kernel's device number, which is given out again at
+/// every mount.
+#[test]
+fn records_name_the_volume() {
+    let fixture = SelectorFixture::new(true, true);
+    activate_fixture(&fixture).unwrap();
+    let anchor = persistent_identity_fd(&directory_fd(&fixture.system.path)).unwrap();
+    let store = persistent_identity_fd(&directory_fd(&fixture.store)).unwrap();
+    for witness in [&fixture.system.path, &fixture.self_managed.path] {
+        let claim =
+            decode_authority(&std::fs::read(witness.join(AUTHORITY_RECORD_NAME)).unwrap()).unwrap();
+        assert_eq!(claim.selected_identity, anchor);
+    }
+    let prepare =
+        decode_prepare(&std::fs::read(fixture.system.path.join(PREPARING_RECORD_NAME)).unwrap())
+            .unwrap();
+    assert_eq!(prepare.authority_identity, anchor);
+    assert_eq!(prepare.store_identity, store);
+    #[cfg(target_os = "macos")]
+    {
+        let kernel = strong_identity_fd(&directory_fd(&fixture.system.path)).unwrap();
+        assert_ne!(anchor.device() & VOLUME_NUMBER_BIT, 0);
+        assert_eq!(kernel.device() & VOLUME_NUMBER_BIT, 0);
+        assert_eq!(anchor.mount_id(), anchor.device());
+        assert_eq!(
+            (anchor.inode(), anchor.incarnation()),
+            (kernel.inode(), kernel.incarnation())
+        );
+    }
+    activate_fixture(&fixture).unwrap();
+}
+
+/// Records written with the kernel's device number, which is every record an
+/// earlier release wrote, still open while that number is the same, and are
+/// left as they were.
+#[test]
+fn kernel_numbered_records_open() {
+    let fixture = SelectorFixture::new(true, true);
+    activate_fixture(&fixture).unwrap();
+    rewrite_record_identities(&fixture, |directory| {
+        strong_identity_fd(&directory_fd(directory)).unwrap()
+    });
+    let claim = fixture.system.path.join(AUTHORITY_RECORD_NAME);
+    let before = std::fs::read(&claim).unwrap();
+    activate_fixture(&fixture).unwrap();
+    assert_eq!(std::fs::read(&claim).unwrap(), before);
+}
+
+/// The same records after the device was given another number: the anchor is
+/// still the directory they name by inode and creation time, and the refusal
+/// says that the number changed. A different inode is a different directory,
+/// and stays an invalid claim.
+#[test]
+fn renumbered_device_is_named() {
+    let renumbered = |directory: &Path, inode_offset: u64| {
+        let kernel = strong_identity_fd(&directory_fd(directory)).unwrap();
+        let device = kernel.device() + 1;
+        let mount = if kernel.mount_id() == kernel.device() {
+            device
+        } else {
+            kernel.mount_id()
+        };
+        StrongObjectIdentity::new_with_mount(
+            device,
+            kernel.inode() + inode_offset,
+            kernel.incarnation(),
+            mount,
+        )
+    };
+    let fixture = SelectorFixture::new(true, true);
+    activate_fixture(&fixture).unwrap();
+    let current = strong_identity_fd(&directory_fd(&fixture.system.path))
+        .unwrap()
+        .device();
+
+    rewrite_record_identities(&fixture, |directory| renumbered(directory, 0));
+    assert!(matches!(
+        activate_fixture(&fixture),
+        Err(StoreActivationError::AuthorityRenumbered { path, recorded, current: found })
+            if path == fixture.system.path && recorded == current + 1 && found == current
+    ));
+
+    rewrite_record_identities(&fixture, |directory| renumbered(directory, 1));
+    assert!(matches!(
+        activate_fixture(&fixture),
+        Err(StoreActivationError::AuthorityClaimInvalid { .. })
+    ));
+}

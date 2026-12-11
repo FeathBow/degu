@@ -3332,6 +3332,88 @@ pub(crate) fn strong_identity_fd(
     Err(RecoveryRebindError::StrongIdentityUnavailable)
 }
 
+/// Set in a device number that names a volume, and clear in every number the
+/// kernel hands out, so a record says which of the two it holds.
+pub(crate) const VOLUME_NUMBER_BIT: u64 = 1 << 63;
+
+/// The identity to write in a record that has to name this object again after
+/// the filesystem is mounted another time.
+///
+/// macOS numbers a device when it mounts it, so the number in
+/// [`strong_identity_fd`] can differ after a restart for a directory nobody
+/// touched. Here the device and the mount are a number made from the volume's
+/// UUID, which the volume keeps. Elsewhere this is `strong_identity_fd`.
+#[cfg(target_os = "macos")]
+pub(crate) fn persistent_identity_fd(
+    fd: &OwnedFd,
+) -> Result<StrongObjectIdentity, RecoveryRebindError> {
+    let kernel = strong_identity_fd(fd)?;
+    let volume = volume_number(fd)?;
+    Ok(StrongObjectIdentity::new_with_mount(
+        volume,
+        kernel.inode(),
+        kernel.incarnation(),
+        volume,
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn persistent_identity_fd(
+    fd: &OwnedFd,
+) -> Result<StrongObjectIdentity, RecoveryRebindError> {
+    strong_identity_fd(fd)
+}
+
+/// A number for the volume holding this object, the same at every mount.
+#[cfg(target_os = "macos")]
+fn volume_number(fd: &OwnedFd) -> Result<u64, RecoveryRebindError> {
+    use sha2::{Digest, Sha256};
+    const UUID_BYTES: usize = 16;
+    /// The kernel writes the length of what it returns, then the attribute.
+    #[repr(C)]
+    struct VolumeUuid {
+        length: u32,
+        uuid: [u8; UUID_BYTES],
+    }
+    let request = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut reply = VolumeUuid {
+        length: 0,
+        uuid: [0; UUID_BYTES],
+    };
+    // SAFETY: the request and the reply are live for the call, the reply is
+    // plain bytes of the stated size, and the descriptor stays owned.
+    let status = unsafe {
+        libc::fgetattrlist(
+            fd.as_raw_fd(),
+            std::ptr::from_ref(&request).cast_mut().cast(),
+            std::ptr::from_mut(&mut reply).cast(),
+            std::mem::size_of::<VolumeUuid>(),
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(RecoveryRebindError::Io(io::Error::last_os_error()));
+    }
+    if reply.length as usize != std::mem::size_of::<VolumeUuid>() || reply.uuid == [0; UUID_BYTES] {
+        return Err(RecoveryRebindError::StrongIdentityUnavailable);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"degu-volume-number-v1\0");
+    digest.update(reply.uuid);
+    let digest = digest.finalize();
+    let mut number = [0_u8; 8];
+    number.copy_from_slice(&digest[..8]);
+    Ok(u64::from_be_bytes(number) | VOLUME_NUMBER_BIT)
+}
+
 fn timestamp_incarnation(seconds: i64, nanos: u32) -> Result<u64, RecoveryRebindError> {
     let seconds =
         u64::try_from(seconds).map_err(|_| RecoveryRebindError::StrongIdentityUnavailable)?;

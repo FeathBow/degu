@@ -95,7 +95,10 @@ fn dispatch(command: Command, ui: runtime::Ui) -> Result<()> {
     match command {
         Command::Scan(args) => commands::scan::run(args, ui),
         Command::Tui(args) => commands::tui::run(args, ui),
-        Command::Init { output } => commands::init::run(output.json),
+        Command::Init {
+            adopt_device_number,
+            output,
+        } => commands::init::run(output.json, adopt_device_number),
         Command::Admin { .. } => unreachable!("handled by dedicated root-only dispatch"),
         Command::Config(output) => commands::config::run(output.json),
         Command::Doctor { output } => commands::doctor::run(output.json),

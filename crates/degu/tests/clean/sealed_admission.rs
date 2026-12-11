@@ -517,6 +517,81 @@ fn kernel_number_unrecorded() {
     assert!(fixture.cache.join("wheel.whl").is_file());
 }
 
+/// An account as an earlier release left it, after a restart gave its device
+/// another number: the anchor's records and the store's copy of them hold a
+/// kernel number that is no longer the device's. A clean is refused, the
+/// adoption is one explicit command, and after it the account cleans and
+/// undoes again. A second adoption finds nothing to do.
+#[cfg(target_os = "macos")]
+#[test]
+fn renumbered_account_adopts() {
+    let json = |output: &std::process::Output| -> serde_json::Value {
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let kernel = std::fs::metadata(&fixture.cache).unwrap().dev();
+    let volume = degu_core::device::recorded(kernel);
+    // Activate the account and leave nothing staged.
+    assert_output_success(&fixture.run(&["clean", "--yes", "--json"]));
+    assert_output_success(&fixture.run(&["undo", "--json"]));
+    assert!(fixture.cache.join("wheel.whl").is_file());
+
+    let store = fixture.state.path().join("degu/sealed-staging");
+    let mut rewritten = 0;
+    for record in [
+        fixture.anchor.join("sealed-staging.authority"),
+        fixture.anchor.join("sealed-staging.prepare"),
+        fixture.anchor.join("sealed-staging.active"),
+        store.join("store.activation"),
+    ] {
+        let mut bytes = std::fs::read(&record).unwrap();
+        let mut at = 0;
+        while at + 8 <= bytes.len() {
+            if bytes[at..at + 8] == volume.to_be_bytes() {
+                bytes[at..at + 8].copy_from_slice(&(kernel + 1).to_be_bytes());
+                rewritten += 1;
+                at += 8;
+            } else {
+                at += 1;
+            }
+        }
+        std::fs::write(&record, bytes).unwrap();
+    }
+    assert!(rewritten >= 8, "{rewritten}");
+
+    // The test anchor is opened alone, without the selector that words the
+    // refusal for a real account, so only the refusal itself is checked here.
+    let refused = fixture.run(&["clean", "--yes", "--json"]);
+    assert!(!refused.status.success());
+    assert!(fixture.cache.join("wheel.whl").is_file());
+    assert!(!fixture.anchor.join("sealed-staging.devices").exists());
+
+    let adopted = fixture.run(&["init", "--adopt-device-number", "--json"]);
+    assert_output_success(&adopted);
+    let adopted = json(&adopted);
+    assert_eq!(adopted["status"], "adopted", "{adopted:#}");
+    assert_eq!(adopted["recorded_device"], kernel + 1, "{adopted:#}");
+    assert_eq!(adopted["current_device"], kernel, "{adopted:#}");
+    assert!(fixture.anchor.join("sealed-staging.devices").is_file());
+
+    assert_output_success(&fixture.run(&["clean", "--yes", "--json"]));
+    assert!(!fixture.cache.exists());
+    // What the account writes from now on names the device as its records
+    // always did, not as the kernel does today.
+    let log = std::fs::read_to_string(fixture.state.path().join("degu/ops.jsonl")).unwrap();
+    assert!(log.contains(&format!("\"device\":{}", kernel + 1)), "{log}");
+    assert!(!log.contains(&format!("\"device\":{kernel},")), "{log}");
+    assert_output_success(&fixture.run(&["undo", "--json"]));
+    assert!(fixture.cache.join("wheel.whl").is_file());
+
+    let again = fixture.run(&["init", "--adopt-device-number", "--json"]);
+    assert_output_success(&again);
+    assert_eq!(json(&again)["status"], "not_needed");
+    assert_eq!(json(&again)["mutated"], false);
+}
+
 /// The human preview has to promise what execution will do. A tree whose only extended
 /// attributes are on regular files is now deleted, so the preview that used to say it
 /// would not be must say it will.

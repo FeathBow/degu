@@ -87,7 +87,10 @@ fn refuse_activated_store_in(
 /// under a different `XDG_STATE_HOME` is not visible here, so a clean result
 /// is evidence and not proof: it catches the case degu itself creates by
 /// default, which is the one people land in.
-pub(crate) fn run(json: bool) -> Result<()> {
+pub(crate) fn run(json: bool, adopt_device_number: bool) -> Result<()> {
+    if adopt_device_number {
+        return adopt_device_number_now(json);
+    }
     set_up(json).map_err(|error| {
         crate::commands::room::advise(error, crate::commands::room::Case::Init, None, &[])
     })
@@ -135,6 +138,55 @@ fn set_up(json: bool) -> Result<()> {
         mutated,
         json,
     )
+}
+
+const ADOPTION: &str = "device_number_adoption";
+
+/// The one step that accepts a device number the kernel changed. Everything
+/// it checks and the single record it writes are in the core; this prints
+/// what happened.
+fn adopt_device_number_now(json: bool) -> Result<()> {
+    use degu_core::activation::DeviceAdoption;
+    let adoption = degu_core::activation::adopt_current_euid_device_numbers()
+        .context("refused to adopt a changed device number")?;
+    match (adoption, json) {
+        (DeviceAdoption::NothingToAdopt, true) => crate::output::stdoutln!(
+            "{}",
+            serde_json::json!({"action": ADOPTION, "status": "not_needed", "mutated": false})
+        ),
+        (DeviceAdoption::NothingToAdopt, false) => crate::output::stdoutln!(
+            "Nothing to adopt: no anchor of this account is recorded under a device number that has since changed."
+        ),
+        (
+            DeviceAdoption::Adopted {
+                path,
+                recorded,
+                current,
+            },
+            true,
+        ) => crate::output::stdoutln!(
+            "{}",
+            serde_json::json!({
+                "action": ADOPTION,
+                "status": "adopted",
+                "mutated": true,
+                "path": path,
+                "recorded_device": recorded,
+                "current_device": current,
+            })
+        ),
+        (
+            DeviceAdoption::Adopted {
+                path,
+                recorded,
+                current,
+            },
+            false,
+        ) => crate::output::stdoutln!(
+            "Adopted: this account's records name its device as {recorded} and the system now calls it {current}. The anchor at {} keeps the recorded number, so the records are read as they were written. Run 'degu doctor' to check the account.",
+            crate::presentation::escape_terminal_controls(&path.display().to_string())
+        ),
+    }
 }
 
 /// With NFS, Lustre or similar on the path to the anchor, none can exist, and none

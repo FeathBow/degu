@@ -777,7 +777,7 @@ pub fn current_euid_device_view() -> crate::device::DeviceView {
 pub(super) fn device_view_of(locators: &[ActivationAnchorLocator]) -> crate::device::DeviceView {
     let holds_kernel_numbers = |locator: &ActivationAnchorLocator| {
         let Ok(authority) = open_activation_anchor_with(locator, AnchorAccess::ReadOnly) else {
-            return false;
+            return None;
         };
         let claim = read_optional_authority(&authority)
             .ok()
@@ -791,12 +791,149 @@ pub(super) fn device_view_of(locators: &[ActivationAnchorLocator]) -> crate::dev
             .into_iter()
             .flatten()
             .any(|identity| identity.device() & crate::device::VOLUME_NUMBER_BIT == 0)
+            .then_some(authority.adopted)
     };
-    if locators.iter().any(holds_kernel_numbers) {
-        crate::device::DeviceView::Kernel
-    } else {
-        crate::device::DeviceView::Volume
+    match locators.iter().find_map(holds_kernel_numbers) {
+        Some(adopted) if adopted.pairs().next().is_some() => {
+            crate::device::DeviceView::Adopted(adopted)
+        }
+        Some(_) => crate::device::DeviceView::Kernel,
+        None => crate::device::DeviceView::Volume,
     }
+}
+
+/// What [`adopt_current_euid_device_numbers`] found and did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceAdoption {
+    /// No anchor of this account is recorded under a number the kernel has
+    /// since changed.
+    NothingToAdopt,
+    /// The anchor at `path` now keeps the numbers its records hold.
+    Adopted {
+        path: PathBuf,
+        /// The number the records hold for the anchor's device.
+        recorded: u64,
+        /// The number the kernel gives that device now.
+        current: u64,
+    },
+}
+
+/// Lets an account claimed by an earlier release go on using its records
+/// after the kernel gave its device another number.
+///
+/// This is the one step that accepts a changed device number, and nothing
+/// takes it implicitly. It is taken only when the anchor is the directory its
+/// claim records by inode and creation time on the recorded kind of
+/// filesystem, and when the store its records name, if it is still there, is
+/// likewise the recorded directory. It writes one record into the anchor,
+/// saying which number the account's records hold for each volume, and
+/// changes no other record. From then on those volumes answer to their
+/// recorded numbers whatever the kernel calls them.
+pub fn adopt_current_euid_device_numbers() -> Result<DeviceAdoption, StoreActivationError> {
+    #[cfg(feature = "integration-test-anchor")]
+    if std::env::var_os(INTEGRATION_TEST_NO_ANCHOR_ENV).is_some() {
+        return Ok(DeviceAdoption::NothingToAdopt);
+    }
+    #[cfg(feature = "integration-test-anchor")]
+    if let Some(path) = std::env::var_os(INTEGRATION_TEST_ANCHOR_ENV) {
+        return adopt_device_numbers_in(&[ActivationAnchorLocator {
+            path: PathBuf::from(path),
+            kind: AnchorKind::IntegrationTest,
+        }]);
+    }
+    adopt_device_numbers_in(&[
+        ActivationAnchorLocator::for_current_euid()?,
+        ActivationAnchorLocator::for_current_euid_self()?,
+    ])
+}
+
+pub(super) fn adopt_device_numbers_in(
+    locators: &[ActivationAnchorLocator],
+) -> Result<DeviceAdoption, StoreActivationError> {
+    // Only macOS gives a volume a number of its own to keep an old one under.
+    if cfg!(not(target_os = "macos")) {
+        return Ok(DeviceAdoption::NothingToAdopt);
+    }
+    // Every anchor that exists is locked before any is changed, as a mutation
+    // session would lock them.
+    let mut authorities = Vec::new();
+    for locator in locators {
+        match open_activation_anchor_with(locator, AnchorAccess::Exclusive) {
+            Ok(authority) => authorities.push(authority),
+            Err(StoreActivationError::AnchorNotProvisioned { .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    for authority in &authorities {
+        let invalid = || StoreActivationError::AuthorityClaimInvalid {
+            path: authority.path.clone(),
+        };
+        let Some(claim) =
+            read_optional_authority(authority).map_err(store_error_from_record_read)?
+        else {
+            continue;
+        };
+        // A peer holds a copy of the claim as a witness; only the anchor the
+        // claim selects is the one it records.
+        if claim.selected_locator != authority.path
+            || claim.selected_backend != authority.backend
+            || !authority.was_renumbered_since(claim.selected_identity)
+        {
+            continue;
+        }
+        let mut pairs = vec![(
+            authority.persistent.device(),
+            claim.selected_identity.device(),
+        )];
+        if let Some(prepare) =
+            read_optional_prepare(authority).map_err(store_error_from_record_read)?
+        {
+            if prepare.activation_id != claim.selection_id
+                || prepare.authority_identity != claim.selected_identity
+                || prepare.authority_backend != authority.backend
+            {
+                return Err(invalid());
+            }
+            match open_recorded_store(&prepare.store_locator, AnchorAccess::ReadOnly)? {
+                RecordedStore::Open(store) => {
+                    let volume = volume_identity_fd(store.directory_fd())
+                        .map_err(|_| StoreActivationError::Identity)?;
+                    let kernel = kernel_identity_fd(store.directory_fd())
+                        .map_err(|_| StoreActivationError::Identity)?;
+                    let recorded = prepare.store_identity;
+                    if recorded.inode() != kernel.inode()
+                        || recorded.incarnation() != kernel.incarnation()
+                        || store.certified_backend() != prepare.store_backend
+                    {
+                        return Err(invalid());
+                    }
+                    if recorded != kernel && recorded != volume {
+                        pairs.push((volume.device(), recorded.device()));
+                    }
+                }
+                // A store that is gone or unreadable is reported by the
+                // session that looks for it; it adds nothing to adopt.
+                RecordedStore::Lost | RecordedStore::Corrupt => {}
+            }
+        }
+        let adopted = crate::device::AdoptedDevices::new(&pairs).ok_or_else(invalid)?;
+        publish_record(
+            &authority.directory,
+            &authority.path,
+            DEVICE_RECORD_NAME,
+            &encode_devices(&DeviceRecord {
+                selection_id: claim.selection_id,
+                adopted,
+            }),
+            "adopted device numbers",
+        )?;
+        return Ok(DeviceAdoption::Adopted {
+            path: authority.path.clone(),
+            recorded: claim.selected_identity.device(),
+            current: authority.identity.device(),
+        });
+    }
+    Ok(DeviceAdoption::NothingToAdopt)
 }
 
 pub(super) fn production_authority_selection() -> Result<AuthoritySelection, StoreActivationError> {
@@ -982,18 +1119,24 @@ where
         }
     };
     // A new claim holds the persistent identity. One that is already there may
-    // hold the kernel's, and is then republished as it stands.
+    // hold the kernel's, or the number this account adopted, and is then
+    // republished as it stands.
     let claim_naming = |selected_identity| AuthorityRecord {
         selection_id,
         selected_locator: authority.path.clone(),
         selected_identity,
         selected_backend: authority.backend,
     };
-    let Some(expected) = [authority.persistent, authority.identity]
-        .into_iter()
-        .map(claim_naming)
-        .find(|candidate| existing.is_none_or(|claim| claim == candidate))
-    else {
+    let adopted = adopted_identity(authority.adopted, authority.persistent, authority.identity);
+    let Some(expected) = [
+        Some(authority.persistent),
+        Some(authority.identity),
+        adopted,
+    ]
+    .into_iter()
+    .flatten()
+    .map(claim_naming)
+    .find(|candidate| existing.is_none_or(|claim| claim == candidate)) else {
         return Err(StoreActivationError::AuthorityClaimInvalid {
             path: authority.path.clone(),
         });

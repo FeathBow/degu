@@ -9,7 +9,10 @@
 //! UUID.
 //!
 //! An account whose records were written with the kernel's numbers is read
-//! under [`DeviceView::Kernel`], where [`recorded`] changes nothing.
+//! under [`DeviceView::Kernel`], where [`recorded`] changes nothing. Once the
+//! kernel has renumbered a volume of such an account, the account can adopt
+//! the change: under [`DeviceView::Adopted`] that volume goes on answering to
+//! the number its records hold.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -25,6 +28,64 @@ pub enum DeviceView {
     Kernel,
     /// The volume's number where the platform has one.
     Volume,
+    /// The kernel's number, except that each listed volume keeps the number
+    /// the account's records already hold for it, whatever the kernel calls
+    /// it now.
+    Adopted(AdoptedDevices),
+}
+
+/// The most volumes one account can keep an old number for.
+pub const MAX_ADOPTED_DEVICES: usize = 4;
+
+/// For each of a few volumes, the kernel number an account's records hold
+/// for it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AdoptedDevices([Option<(u64, u64)>; MAX_ADOPTED_DEVICES]);
+
+impl AdoptedDevices {
+    /// `pairs` are a volume's number and the kernel number recorded for it.
+    /// Fails when there are too many, when either number is of the wrong
+    /// kind, or when one volume or one recorded number appears twice with
+    /// different partners.
+    pub fn new(pairs: &[(u64, u64)]) -> Option<Self> {
+        let mut adopted = Self::default();
+        for &(volume, recorded) in pairs {
+            if volume & VOLUME_NUMBER_BIT == 0 || recorded & VOLUME_NUMBER_BIT != 0 {
+                return None;
+            }
+            if adopted.pairs().any(|pair| pair == (volume, recorded)) {
+                continue;
+            }
+            if adopted
+                .pairs()
+                .any(|(other, number)| other == volume || number == recorded)
+            {
+                return None;
+            }
+            *adopted.0.iter_mut().find(|slot| slot.is_none())? = Some((volume, recorded));
+        }
+        Some(adopted)
+    }
+
+    pub fn pairs(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.0.iter().flatten().copied()
+    }
+
+    /// The number the account's records hold for the device the kernel calls
+    /// `raw`, which is on `volume` if it is on a volume at all.
+    ///
+    /// A device that is not listed keeps the kernel's number, unless that
+    /// number is one a listed volume is recorded under. Two filesystems must
+    /// never share a number, so such a device gets one no record holds.
+    fn recorded(&self, raw: u64, volume: Option<u64>) -> u64 {
+        if let Some((_, recorded)) = self.pairs().find(|(listed, _)| Some(*listed) == volume) {
+            return recorded;
+        }
+        if self.pairs().any(|(_, recorded)| recorded == raw) {
+            return volume.unwrap_or(!raw);
+        }
+        raw
+    }
 }
 
 thread_local! {
@@ -67,6 +128,7 @@ pub fn recorded(raw: u64) -> u64 {
     match current() {
         DeviceView::Kernel => raw,
         DeviceView::Volume => volume_number(raw).unwrap_or(raw),
+        DeviceView::Adopted(adopted) => adopted.recorded(raw, volume_number(raw)),
     }
 }
 
@@ -246,6 +308,37 @@ mod tests {
             assert_eq!(current(), DeviceView::Kernel);
         }
         assert_eq!(current(), DeviceView::Volume);
+    }
+
+    /// An adopted volume answers to the number recorded for it. A device left
+    /// out keeps the kernel's number, unless that is the very number a listed
+    /// volume is recorded under: then it gets another, so that two filesystems
+    /// never look like one.
+    #[test]
+    fn adopted_numbers_stay_apart() {
+        let volume = VOLUME_NUMBER_BIT | 5;
+        let other = VOLUME_NUMBER_BIT | 6;
+        let adopted = AdoptedDevices::new(&[(volume, 40)]).unwrap();
+        assert_eq!(adopted.recorded(41, Some(volume)), 40);
+        assert_eq!(adopted.recorded(41, Some(other)), 41);
+        assert_eq!(adopted.recorded(41, None), 41);
+        assert_eq!(adopted.recorded(40, Some(other)), other);
+        assert_eq!(adopted.recorded(40, None), !40);
+        assert_eq!(adopted.recorded(40, Some(volume)), 40);
+
+        assert_eq!(
+            AdoptedDevices::new(&[(volume, 40), (volume, 40)]),
+            Some(adopted)
+        );
+        assert_eq!(AdoptedDevices::new(&[(volume, 40), (volume, 41)]), None);
+        assert_eq!(AdoptedDevices::new(&[(volume, 40), (other, 40)]), None);
+        assert_eq!(AdoptedDevices::new(&[(5, 40)]), None);
+        assert_eq!(AdoptedDevices::new(&[(volume, volume)]), None);
+        let many = (0..=MAX_ADOPTED_DEVICES as u64)
+            .map(|index| (VOLUME_NUMBER_BIT | index, index))
+            .collect::<Vec<_>>();
+        assert_eq!(AdoptedDevices::new(&many), None);
+        assert!(AdoptedDevices::new(&many[1..]).is_some());
     }
 
     /// Two volumes get two numbers, each marked as a volume's. A reply that is

@@ -399,6 +399,53 @@ fn a_directory_carrying_only_provenance_stays_purgeable() {
     );
 }
 
+/// Cargo marks the root of its registry so that File Provider does not sync it and
+/// Time Machine does not back it up, and macOS adds provenance below it. None of the
+/// three grants anything, so the tree is deleted like one without them. One more
+/// attribute under a name nobody has read keeps the same tree in the trash.
+#[cfg(target_os = "macos")]
+#[test]
+fn marked_directories_are_purged() {
+    for (unread, purged) in [(false, true), (true, false)] {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        let nested = fixture.cache.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(nested.join("lib.rs"), b"inner").unwrap();
+        set_macos_xattr(&fixture.cache, c"com.apple.fileprovider.ignore#P", b"1");
+        set_macos_xattr(
+            &fixture.cache,
+            c"com.apple.metadata:com_apple_backup_excludeItem",
+            b"bplist00_\x10\x11com.apple.backupd",
+        );
+        set_provenance_xattr(&nested);
+        if unread {
+            set_macos_xattr(&nested, c"com.apple.fileprovider.ignore", b"1");
+        }
+
+        let preview = fixture.run(&["clean", "-n", "--purge", "--json"]);
+        assert_output_success(&preview);
+        let preview: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+        let preflight = &preview["staging_preflight"][0];
+        assert_eq!(
+            preflight["directory_xattrs_block_purge"], !purged,
+            "{preview:#}"
+        );
+        assert_eq!(
+            preflight["purge_admission"]["supported"], purged,
+            "{preview:#}"
+        );
+
+        let purge = fixture.run(&["clean", "--purge", "--yes", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&purge.stdout).unwrap();
+        assert_eq!(report["executed"][0]["purged"], purged, "{report:#}");
+        assert_eq!(purge.status.success(), purged, "{report:#}");
+        assert!(!fixture.cache.exists(), "{report:#}");
+    }
+}
+
 /// The human preview has to promise what execution will do. A tree whose only extended
 /// attributes are on regular files is now deleted, so the preview that used to say it
 /// would not be must say it will.

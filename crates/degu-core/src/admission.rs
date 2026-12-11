@@ -120,17 +120,31 @@ pub(crate) fn ordinary_regular_xattr_is_admitted(platform: XattrPlatform, name: 
 /// Whether a directory attribute leaves a purge with something it cannot prove.
 ///
 /// No manifest records directory attributes, so a purge refuses a tree carrying
-/// one. `com.apple.provenance` is the exception: macOS attaches it on its own,
-/// it records where bytes came from and grants nothing, so a directory restored
-/// without it is restricted exactly as it was. Counting it would put permanent
-/// deletion out of reach on macOS without making anything safer.
+/// one. [`MACOS_DIRECTORY_MARKERS`] are the exception.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn directory_xattr_blocks_purge(platform: XattrPlatform, name: &[u8]) -> bool {
-    !matches!(
-        classify_xattr(platform, name),
-        XattrNameClass::MacOsProvenance
-    )
+    !(matches!(platform, XattrPlatform::MacOs) && MACOS_DIRECTORY_MARKERS.contains(&name))
 }
+
+/// The directory attributes a purge deletes without a proof of them.
+///
+/// Each is a note to a system service about the directory and gives nobody
+/// access to it, so a directory that lost one is restricted exactly as it was,
+/// and what the purge cannot prove is a marker the owner of the cache writes
+/// again. macOS attaches `com.apple.provenance` on its own to record where
+/// bytes came from. The other two ask File Provider not to sync the directory
+/// and Time Machine not to back it up; Cargo sets both on the root of its
+/// registry and of its git checkouts. Counting any of them puts permanent
+/// deletion of such a cache out of reach without making anything safer.
+///
+/// The names are exact. `com.apple.metadata:` as a prefix also carries where a
+/// download came from, and an unknown name could mean anything.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_DIRECTORY_MARKERS: [&[u8]; 3] = [
+    b"com.apple.provenance",
+    b"com.apple.fileprovider.ignore#P",
+    b"com.apple.metadata:com_apple_backup_excludeItem",
+];
 
 #[cfg(not(any(target_os = "macos", test)))]
 pub(crate) fn directory_xattr_blocks_purge(_platform: XattrPlatform, _name: &[u8]) -> bool {
@@ -292,15 +306,29 @@ mod tests {
     }
 
     #[test]
-    fn only_provenance_lets_a_directory_attribute_through_the_purge_gate() {
-        assert!(!directory_xattr_blocks_purge(
-            XattrPlatform::MacOs,
-            b"com.apple.provenance"
-        ));
+    fn only_markers_pass_the_purge_gate() {
+        for marker in [
+            &b"com.apple.provenance"[..],
+            &b"com.apple.fileprovider.ignore#P"[..],
+            &b"com.apple.metadata:com_apple_backup_excludeItem"[..],
+        ] {
+            assert!(
+                !directory_xattr_blocks_purge(XattrPlatform::MacOs, marker),
+                "{marker:?}"
+            );
+            // The same bytes on another platform are a name nobody has read.
+            assert!(
+                directory_xattr_blocks_purge(XattrPlatform::Linux, marker),
+                "{marker:?}"
+            );
+        }
         for blocking in [
             &b"com.apple.quarantine"[..],
             &b"com.apple.FinderInfo"[..],
             &b"com.apple.metadata:kMDItemWhereFroms"[..],
+            &b"com.apple.metadata:com_apple_backup_excludeItem2"[..],
+            &b"com.apple.fileprovider.ignore"[..],
+            &b"com.apple.fileprovider.fpfs#P"[..],
             &b"com.apple.unknown"[..],
         ] {
             assert!(

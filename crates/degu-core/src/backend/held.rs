@@ -611,10 +611,10 @@ pub(crate) struct HeldTreePolicyAssessment {
     pub(crate) regular_xattrs: RegularXattrTopology,
     /// Whether any directory in the tree carries an extended attribute that sealed
     /// purge refuses. No proof covers directory metadata, so one that could mean
-    /// anything refuses the deletion; the provenance record macOS attaches on its own
-    /// is the one exception, named in `admission`. A preview has to be able to say so
+    /// anything refuses the deletion; the markers named in `admission` are the
+    /// exception. A preview has to be able to say so
     /// before anyone confirms a permanent deletion. This is not "has any attribute":
-    /// a directory carrying only the exception answers false.
+    /// a directory carrying only those answers false.
     pub(crate) directory_xattrs_block_purge: bool,
     pub(crate) assessed_at: std::time::SystemTime,
 }
@@ -718,10 +718,8 @@ pub(crate) fn assess_tree_admission(
 /// Whether any directory in this tree carries an extended attribute a purge refuses.
 ///
 /// This is deliberately not "carries any attribute". `admission` decides which names
-/// count, and the provenance record macOS attaches on its own does not: it says where
-/// bytes came from and grants nothing, so a directory restored without it is restricted
-/// exactly as it was. Counting it would have put permanent deletion out of reach on
-/// that platform without making anything safer.
+/// count, and the markers it lists do not: each is a note to a system service and
+/// grants nothing, so a directory that lost one is restricted exactly as it was.
 ///
 /// Proof schema v3 binds ordinary regular-file xattr names and values into the content
 /// manifest, and symlink xattrs fail closed at admission, so directory xattrs are the

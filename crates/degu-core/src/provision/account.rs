@@ -225,9 +225,9 @@ const RESOLVER_OUTPUT_CAP_BYTES: usize = 8 * 1024;
 /// database does not already name — ambient environment still cannot redirect
 /// the protocol.
 ///
-/// Absence is itself an answer. A host with no resolver at these paths has no
-/// name service switch either, so its libc lookup was already complete and a
-/// miss really does mean the account does not exist.
+/// A host with no resolver at these paths leaves only the libc answer. A trimmed
+/// image can have a name service switch and no `getent`, so that answer is the best
+/// available rather than a proof the account does not exist.
 #[cfg(target_os = "linux")]
 fn delegated_home_dir(uid: libc::uid_t) -> Result<Option<PathBuf>, AccountBaseError> {
     delegated_home_dir_from(RESOLVER_BINARIES, uid)

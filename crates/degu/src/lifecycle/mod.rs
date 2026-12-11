@@ -38,7 +38,7 @@ pub(crate) use stage::feasibility;
 pub(crate) use stage::{
     CapturedCleanPlan, CleanExecution, CleanExecutionFailure, cleaned_resources,
 };
-pub(crate) use storage::sealed_staging_store_path;
+pub(crate) use storage::{AccountRoute, account_route, sealed_staging_store_path};
 pub(crate) use storage::{
     StoreCoverage, activated_store_coverage, forget_trash_root, publish_existing_namespace,
     same_directory, state_home_of,
@@ -104,6 +104,7 @@ impl Lifecycle {
                 error
             }
         })?;
+        let trash_root_locks = storage::lock_trash_roots(&self.ctx)?;
         let (sealed_staging, unsupported_legacy_lease) =
             match storage::sealed_staging_store_for_mutation(&self.ctx)? {
                 MutationStoreActivation::Activated(activated) => {
@@ -154,6 +155,7 @@ impl Lifecycle {
         Ok(MutationSession {
             lifecycle: self,
             _mutation_lock: mutation_lock,
+            _trash_root_locks: trash_root_locks,
             sealed_staging,
             forward_clean,
             authority_purged: std::collections::HashSet::new(),
@@ -177,6 +179,7 @@ pub(crate) struct WaitingForRoom {
 pub(crate) struct MutationSession {
     lifecycle: Lifecycle,
     _mutation_lock: std::fs::File,
+    _trash_root_locks: storage::TrashRootLocks,
     // When activated, retains the exact WAL lease for the entire production
     // mutation session. `None` is allowed only for authenticated
     // UnsupportedNeverActivated. Direct purge keeps the lease for conflict
@@ -416,11 +419,16 @@ impl MutationSession {
         let blocker = |path: &Path| {
             sealed_legacy_undo_block(path, &sealed_destinations, anchors_authenticated)
         };
+        let anchorless = self
+            ._unsupported_legacy_lease
+            .as_ref()
+            .is_some_and(UnsupportedNeverActivatedLease::holds_no_authority);
         undo::undo_group(
             &self.lifecycle.ctx,
             self.sealed_staging.as_deref_mut(),
             &blocker,
             wanted,
+            anchorless,
         )
     }
 
@@ -489,6 +497,9 @@ impl MutationSession {
             } else {
                 SealedPurgeOutcome::Legacy
             };
+        }
+        if let Err(error) = storage::require_entry_lock(&normalized) {
+            return SealedPurgeOutcome::Blocked(format!("{error:#}"));
         }
         let (source_anchor, destination_anchor) = match mount::open_pair_fds(&anchor) {
             Ok(anchors) => anchors,
@@ -691,11 +702,11 @@ fn sealed_legacy_undo_block(
 }
 
 #[cfg(debug_assertions)]
-fn integration_test_legacy_clean() -> bool {
+pub(super) fn integration_test_legacy_clean() -> bool {
     std::env::var_os("DEGU_INTEGRATION_TEST_LEGACY_CLEAN").is_some()
 }
 
 #[cfg(not(debug_assertions))]
-fn integration_test_legacy_clean() -> bool {
+pub(super) fn integration_test_legacy_clean() -> bool {
     false
 }

@@ -67,12 +67,23 @@ pub(crate) fn probe(
 ) -> Result<HeldTreePolicyAssessmentOutcome, ProbeFailure> {
     let source_parent = rustix::fs::open(canonical_parent, OPEN_DIRECTORY, Mode::empty())
         .map_err(ProbeFailure::ParentUnavailable)?;
-    let name_fits = trash_holds(&source_parent, basename, sequence);
-    let evidence = certify_held_fd(source_parent).map_err(ProbeFailure::Certification)?;
-    if !name_fits {
+    // Before the backend: a name too long stops a move by path as surely as a sealed
+    // one, and a filesystem that cannot be sealed must not hide it.
+    if !trash_holds(&source_parent, basename, sequence) {
         return Err(ProbeFailure::NameTooLong);
     }
+    let evidence = certify_held_fd(source_parent).map_err(ProbeFailure::Certification)?;
     assess_held_tree_policy_metadata(evidence, basename).map_err(ProbeFailure::Assessment)
+}
+
+/// [`probe`]'s name question alone, for a location that moves by path.
+pub(crate) fn name_fits(
+    canonical_parent: &Path,
+    basename: &OsStr,
+    sequence: u64,
+) -> Result<bool, rustix::io::Errno> {
+    let source_parent = rustix::fs::open(canonical_parent, OPEN_DIRECTORY, Mode::empty())?;
+    Ok(trash_holds(&source_parent, basename, sequence))
 }
 
 /// Whether the trash can hold `basename` under the name a reservation of

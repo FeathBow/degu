@@ -1,3 +1,4 @@
+use crate::lifecycle::AccountRoute;
 use crate::lifecycle::feasibility::{ProbeFailure, ShapeBounds};
 use crate::presentation::escape_terminal_text;
 use degu_core::backend::{
@@ -51,6 +52,9 @@ pub(super) enum PreviewStagingStatus {
         category: &'static str,
         reason: String,
     },
+    /// The source is on a filesystem degu cannot seal, so a clean moves it by
+    /// path, with the operation log to restore from. There is nothing to assess.
+    PathBased,
     SealedPathUnavailable {
         kind: &'static str,
         category: &'static str,
@@ -87,12 +91,14 @@ pub(crate) enum PlanAssessment {
 pub(crate) fn plan_assessment(
     ctx: degu_core::ecosystem::DetectCtx,
 ) -> impl Fn(&Finding) -> PlanAssessment {
-    move |finding| match PreviewStagingAssessment::assess(finding, false, true).status {
+    let route = crate::lifecycle::account_route(&ctx);
+    move |finding| match PreviewStagingAssessment::assess(finding, false, true, &route).status {
         PreviewStagingStatus::TreePolicyAssessed { tree, .. } => PlanAssessment::Admitted(
             crate::lifecycle::feasibility::staging_shapes(&ctx, finding)
                 .ok()
                 .and_then(|shapes| WalCost::of(shapes, Some(tree))),
         ),
+        PreviewStagingStatus::PathBased => PlanAssessment::Admitted(None),
         PreviewStagingStatus::Blocked { reason, .. }
         | PreviewStagingStatus::WalFull { reason, .. }
         | PreviewStagingStatus::DeferredUntilExecutionSeal { reason, .. }
@@ -134,9 +140,14 @@ pub(crate) fn room_refusals<'a>(
 }
 
 impl PreviewStagingAssessment {
-    pub(super) fn assess(finding: &Finding, purge_requested: bool, atomic_selection: bool) -> Self {
+    pub(super) fn assess(
+        finding: &Finding,
+        purge_requested: bool,
+        atomic_selection: bool,
+        route: &AccountRoute,
+    ) -> Self {
         let path = finding.path().to_path_buf();
-        let status = apply_selection_policy(assess_path(&path), atomic_selection);
+        let status = apply_selection_policy(assess_path(&path, route), atomic_selection);
         Self {
             path,
             purge_requested,
@@ -148,8 +159,17 @@ impl PreviewStagingAssessment {
         &self.path
     }
 
+    /// Whether a clean would move this location: its tree passed assessment, or
+    /// it moves by path and has none to pass.
     pub(super) fn is_tree_policy_assessed(&self) -> bool {
-        matches!(self.status, PreviewStagingStatus::TreePolicyAssessed { .. })
+        matches!(
+            self.status,
+            PreviewStagingStatus::TreePolicyAssessed { .. } | PreviewStagingStatus::PathBased
+        )
+    }
+
+    pub(super) fn is_path_based(&self) -> bool {
+        matches!(self.status, PreviewStagingStatus::PathBased)
     }
 
     pub(super) fn has_internal_hard_links(&self) -> bool {
@@ -198,7 +218,9 @@ impl PreviewStagingAssessment {
 
     pub(super) fn reason(&self) -> Option<&str> {
         match &self.status {
-            PreviewStagingStatus::TreePolicyAssessed { .. } => None,
+            PreviewStagingStatus::TreePolicyAssessed { .. } | PreviewStagingStatus::PathBased => {
+                None
+            }
             PreviewStagingStatus::Blocked { reason, .. }
             | PreviewStagingStatus::WalFull { reason, .. }
             | PreviewStagingStatus::DeferredUntilExecutionSeal { reason, .. }
@@ -296,6 +318,10 @@ impl PreviewStagingAssessment {
                 "category": category,
                 "reason": reason,
             }),
+            PreviewStagingStatus::PathBased => serde_json::json!({
+                "path": path,
+                "status": "path_based",
+            }),
             PreviewStagingStatus::SealedPathUnavailable {
                 kind,
                 category,
@@ -387,7 +413,7 @@ fn hex(bytes: &[u8]) -> String {
     encoded
 }
 
-fn assess_path(path: &Path) -> PreviewStagingStatus {
+fn assess_path(path: &Path, route: &AccountRoute) -> PreviewStagingStatus {
     // Resolve and hold the parent before touching the child. In particular, a
     // read-only parent without search permission must reach core's explicit
     // deferral rather than being hidden by canonicalizing the child first.
@@ -418,6 +444,25 @@ fn assess_path(path: &Path) -> PreviewStagingStatus {
             );
         }
     };
+    // A session with no sealed store moves everything by path, whatever the source's
+    // filesystem, so the seal's rules are not the ones this location will meet.
+    match route {
+        AccountRoute::Sealed => {}
+        AccountRoute::ByPath | AccountRoute::Anchorless => {
+            return match crate::lifecycle::feasibility::name_fits(&canonical_parent, basename, 1) {
+                Ok(false) => name_too_long(),
+                Ok(true) => PreviewStagingStatus::PathBased,
+                Err(error) => unavailable(
+                    "source_parent_unavailable",
+                    "race_or_io",
+                    &format!("failed to hold source parent: {error}"),
+                ),
+            };
+        }
+        AccountRoute::Stranded(refusal) => {
+            return unavailable("stranded_store", "authority", refusal);
+        }
+    }
     // The preview reads no trash, so it asks of the first sequence.
     match crate::lifecycle::feasibility::probe(&canonical_parent, basename, 1) {
         Err(ProbeFailure::ParentUnavailable(error)) => unavailable(
@@ -425,13 +470,11 @@ fn assess_path(path: &Path) -> PreviewStagingStatus {
             "race_or_io",
             &format!("failed to hold sealed staging source parent: {error}"),
         ),
+        Err(ProbeFailure::Certification(
+            CertificationError::UnsupportedFilesystem | CertificationError::UnsupportedPlatform,
+        )) => PreviewStagingStatus::PathBased,
         Err(ProbeFailure::Certification(error)) => certification_unavailable(error),
-        Err(ProbeFailure::NameTooLong) => PreviewStagingStatus::Blocked {
-            kind: "trash_name_too_long",
-            category: "resource_limit",
-            relative_path: None,
-            reason: crate::lifecycle::feasibility::NAME_TOO_LONG.to_owned(),
-        },
+        Err(ProbeFailure::NameTooLong) => name_too_long(),
         Err(ProbeFailure::Assessment(error)) => assessment_failure_status(error),
         Ok(HeldTreePolicyAssessmentOutcome::TreePolicyAssessed { tree, .. }) => {
             PreviewStagingStatus::TreePolicyAssessed {
@@ -620,6 +663,7 @@ pub(super) fn apply_wal_room(
             PreviewStagingStatus::Blocked { .. }
             | PreviewStagingStatus::DeferredUntilExecutionSeal { .. } => None,
             PreviewStagingStatus::WalFull { .. }
+            | PreviewStagingStatus::PathBased
             | PreviewStagingStatus::SealedPathUnavailable { .. } => continue,
         };
         let Some(cost) = shapes_of(finding).and_then(|shapes| WalCost::of(shapes, tree)) else {
@@ -701,6 +745,15 @@ fn assessment_failure_status_from_parts(
     }
 }
 
+fn name_too_long() -> PreviewStagingStatus {
+    PreviewStagingStatus::Blocked {
+        kind: "trash_name_too_long",
+        category: "resource_limit",
+        relative_path: None,
+        reason: crate::lifecycle::feasibility::NAME_TOO_LONG.to_owned(),
+    }
+}
+
 fn certification_unavailable(error: CertificationError) -> PreviewStagingStatus {
     match error {
         CertificationError::AclPresent => assessment_failure_status_from_parts(
@@ -746,6 +799,45 @@ fn safe(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn route_status(name: &str, route: &AccountRoute) -> PreviewStagingStatus {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        assess_path(&path, route)
+    }
+
+    // Moving by path is this session's answer for every source, so a certified one
+    // is not held to the rules of a seal it will not get.
+    #[test]
+    fn session_by_path_skips_seal() {
+        for route in [AccountRoute::Anchorless, AccountRoute::ByPath] {
+            assert!(matches!(
+                route_status("cache", &route),
+                PreviewStagingStatus::PathBased
+            ));
+        }
+    }
+
+    #[test]
+    fn session_by_path_checks_name() {
+        let status = route_status(&"p".repeat(251), &AccountRoute::Anchorless);
+        let PreviewStagingStatus::Blocked { kind, .. } = status else {
+            panic!("a name the trash cannot hold has to be refused");
+        };
+        assert_eq!(kind, "trash_name_too_long");
+    }
+
+    #[test]
+    fn stranded_is_unavailable() {
+        let route = AccountRoute::Stranded("a store is visible".into());
+        let PreviewStagingStatus::SealedPathUnavailable { kind, .. } =
+            route_status("cache", &route)
+        else {
+            panic!("a stranded account must not preview as movable");
+        };
+        assert_eq!(kind, "stranded_store");
+    }
     use degu_core::seal::wal::StagingShape;
 
     #[test]

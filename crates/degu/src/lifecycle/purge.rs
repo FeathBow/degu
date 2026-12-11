@@ -195,6 +195,18 @@ pub(crate) fn purge_trash_entries(
 ) -> PurgeReport {
     let run = PurgeRun::new(batch);
     let mut report = PurgeReport::default();
+    // A claim, its rollback and the deletion all assume nobody else works in this root.
+    if !entries.is_empty()
+        && let Err(error) = super::storage::require_root_lock(run.batch.trash_root)
+    {
+        let reason = format!("{error:#}");
+        report.failed.extend(
+            entries
+                .into_iter()
+                .map(|entry| (entry.path().to_path_buf(), reason.clone())),
+        );
+        return report;
+    }
     for entry in entries {
         let path = entry.path().to_path_buf();
         if let Some(reason) = run.batch.blocker.and_then(|blocker| blocker(&path)) {

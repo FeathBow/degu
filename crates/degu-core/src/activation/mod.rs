@@ -68,6 +68,8 @@ static NEXT_TEMP_NAME: AtomicU64 = AtomicU64::new(1);
 compile_error!("integration-test-anchor must never be enabled in a release build");
 #[cfg(feature = "integration-test-anchor")]
 const INTEGRATION_TEST_ANCHOR_ENV: &str = "DEGU_INTEGRATION_TEST_ANCHOR";
+#[cfg(feature = "integration-test-anchor")]
+const INTEGRATION_TEST_NO_ANCHOR_ENV: &str = "DEGU_INTEGRATION_TEST_NO_ANCHOR";
 
 mod selection;
 use selection::{
@@ -77,8 +79,8 @@ use selection::{
 pub use selection::{
     ActivationAuthorityMode, AuthorityClaimPublicationState, CurrentEuidAuthorityReadiness,
     CurrentEuidInspection, SelfAuthorityInitializationError, SelfAuthorityInitializationOutcome,
-    SelfAuthorityInitializationPostProvisionError, WalRoomInspectionError,
-    activate_current_euid_store, check_current_euid_mutation_readiness,
+    SelfAuthorityInitializationPostProvisionError, SessionRoute, WalRoomInspectionError,
+    activate_current_euid_store, check_current_euid_mutation_readiness, current_euid_route,
     current_euid_system_authority, current_euid_wal_room, initialize_current_euid_self_authority,
     inspect_euid_authority,
 };
@@ -242,6 +244,10 @@ pub enum StoreActivationError {
     #[error("activation is not in a resumable never/preparing state")]
     NotResumable,
     #[error(
+        "a sealed-staging store exists at {store}, but no anchor can exist on this account's filesystems, so nothing can authenticate it"
+    )]
+    StrandedStore { store: PathBuf },
+    #[error(
         "neither activation authority is provisioned (system: {system}; self-managed: {self_managed})"
     )]
     NoAuthority {
@@ -359,9 +365,18 @@ pub enum MutationStoreActivation {
 /// Opaque proof that every authenticated candidate is record-empty and the
 /// desired backend is explicitly unsupported. Retaining it keeps both selector
 /// locks held, so no competing authority can activate while the legacy
-/// lifecycle is in progress.
+/// lifecycle is in progress. It holds nothing where no candidate exists and the
+/// self-managed anchor's own path is outside the certified set: there no anchor
+/// was ever possible, so no store can have been activated through one.
 pub struct UnsupportedNeverActivatedLease {
-    _authorities: AuthorityLease,
+    _authorities: Option<AuthorityLease>,
+}
+
+impl UnsupportedNeverActivatedLease {
+    /// Whether this session stands on no authority at all, because none could exist.
+    pub fn holds_no_authority(&self) -> bool {
+        self._authorities.is_none()
+    }
 }
 
 #[cfg(test)]
@@ -436,10 +451,10 @@ where
                     }
                     Ok(MutationStoreActivation::UnsupportedNeverActivated(
                         UnsupportedNeverActivatedLease {
-                            _authorities: AuthorityLease {
+                            _authorities: Some(AuthorityLease {
                                 _selected: authority,
                                 _peer: peer.map(|candidate| candidate.authority),
-                            },
+                            }),
                         },
                     ))
                 }

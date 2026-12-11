@@ -743,3 +743,131 @@ fn prospective_trash_routing() {
         resolve_existing_trash_dir(&ctx, &source).unwrap()
     );
 }
+
+// The lock is a file beside the root, where a listing of the root does not see it,
+// and it is the session that lets it go.
+#[test]
+fn trash_root_lock_excludes() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join(".degu-trash");
+    std::fs::create_dir(&root).unwrap();
+    let locks = super::TrashRootLocks::unlocked();
+    super::hold_trash_root_lock(&root).unwrap();
+    // A second ask from this session is the lock it already has.
+    super::hold_trash_root_lock(&root).unwrap();
+    let lock = parent.path().join(".degu-trash.lock");
+    assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+    let other = std::fs::File::open(&lock).unwrap();
+    assert!(other.try_lock().is_err());
+
+    drop(locks);
+    other.try_lock().unwrap();
+    drop(other);
+}
+
+// Someone else holding it is not the same as it being impossible to take. That stops
+// a session, and an unreachable root is left to whatever needs it to say so.
+#[test]
+fn busy_root_stops_session() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join(".degu-trash");
+    std::fs::create_dir(&root).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let ctx = DetectCtx::for_test(
+        parent.path().to_path_buf(),
+        [(
+            "XDG_STATE_HOME".to_owned(),
+            state.path().as_os_str().to_owned(),
+        )],
+    );
+    let degu = state.path().join("degu");
+    std::fs::create_dir_all(&degu).unwrap();
+    std::fs::set_permissions(&degu, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    register_trash_root(state.path(), &root).unwrap();
+    let held = std::fs::File::create(parent.path().join(".degu-trash.lock")).unwrap();
+    held.try_lock().unwrap();
+    let error = super::lock_trash_roots(&ctx).err().unwrap();
+    assert!(error.to_string().contains("holds the lock"), "{error:#}");
+    drop(held);
+
+    std::fs::rename(&root, parent.path().join("aside")).unwrap();
+    assert!(super::lock_trash_roots(&ctx).is_ok());
+}
+
+// A symlink planted at the name is not followed, wherever it points.
+#[test]
+fn root_lock_refuses_symlink() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join(".degu-trash");
+    std::fs::create_dir(&root).unwrap();
+    let elsewhere = parent.path().join("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, parent.path().join(".degu-trash.lock")).unwrap();
+    assert!(super::hold_trash_root_lock(&root).is_err());
+    assert!(!elsewhere.exists());
+}
+
+fn root_fixture() -> (tempfile::TempDir, DetectCtx, std::path::PathBuf) {
+    let parent = tempfile::tempdir().unwrap();
+    let state = parent.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let ctx = DetectCtx::for_test(
+        parent.path().to_path_buf(),
+        [("XDG_STATE_HOME".to_owned(), state.as_os_str().to_owned())],
+    );
+    let root = std::fs::canonicalize(parent.path())
+        .unwrap()
+        .join(".degu-trash");
+    std::fs::create_dir(&root).unwrap();
+    (parent, ctx, root)
+}
+
+// A root this state directory has not heard of may hold anything: another state
+// directory's entries, or this one's from before its registry was lost.
+#[test]
+fn new_root_needs_evidence() {
+    let (_parent, ctx, root) = root_fixture();
+    assert_eq!(super::unproven_new_root(&ctx, &root), None);
+    let foreign = root.join("0001-foreign");
+    std::fs::create_dir(&foreign).unwrap();
+    let refusal = super::unproven_new_root(&ctx, &root).unwrap();
+    assert!(refusal.contains("0001-foreign"), "{refusal}");
+}
+
+// The record a session writes from the WAL names a sealed entry, so it is not what
+// shows an object was moved by path. The same record carrying the by-path mark is,
+// which is what says the refusal is about the mark and not about the fixture.
+#[test]
+fn repaired_record_proves_nothing() {
+    use crate::lifecycle::journal::{OperationLog, RepairRecord, repair_record};
+    let (_parent, ctx, root) = root_fixture();
+    let object = root.join("0001-pip");
+    std::fs::create_dir(&object).unwrap();
+    let repaired = repair_record(RepairRecord {
+        path: ctx.home.join(".cache/pip"),
+        bytes_allocated: 0,
+        inodes: 1,
+        trash_entry: object.clone(),
+        reclamation_id: "repaired".to_owned(),
+        expected_identity: degu_core::oplog::ObjectIdentity::capture(&object).unwrap(),
+        destination_parent: None,
+    });
+    let log = OperationLog::new(&ctx);
+    log.append(&repaired).unwrap();
+    let refusal = super::unproven_new_root(&ctx, &root).unwrap();
+    assert!(refusal.contains("0001-pip"), "{refusal}");
+
+    let mut by_path = repaired;
+    by_path.moved_by_path = true;
+    log.append(&by_path).unwrap();
+    assert_eq!(super::unproven_new_root(&ctx, &root), None);
+}
+
+// One already registered passed the session's gate and need not be asked again per
+// finding, which is what keeps a long plan from reading the log each time.
+#[test]
+fn known_root_is_session_gated() {
+    let (_parent, ctx, root) = root_fixture();
+    std::fs::create_dir(root.join("0001-foreign")).unwrap();
+    register_trash_root(&ctx.xdg_state(), &root).unwrap();
+    assert_eq!(super::unproven_new_root(&ctx, &root), None);
+}

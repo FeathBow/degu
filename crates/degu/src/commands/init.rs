@@ -95,6 +95,14 @@ pub(crate) fn run(json: bool) -> Result<()> {
 
 fn set_up(json: bool) -> Result<()> {
     let cleared = every_refusal_made_first()?;
+    // After the refusals: an account with a store or a system authority is told
+    // about those first, whatever this filesystem can hold.
+    let ctx = DetectCtx::from_process().context("failed to read this account's environment")?;
+    match crate::lifecycle::account_route(&ctx) {
+        crate::lifecycle::AccountRoute::Anchorless => return print_no_setup_needed(json),
+        crate::lifecycle::AccountRoute::Stranded(refusal) => anyhow::bail!("{refusal}"),
+        crate::lifecycle::AccountRoute::Sealed | crate::lifecycle::AccountRoute::ByPath => {}
+    }
     publish_the_namespace_provisioning_requires(&cleared)?;
     let outcome = match initialize_current_euid_self_authority() {
         Ok(outcome) => outcome,
@@ -127,6 +135,22 @@ fn set_up(json: bool) -> Result<()> {
         mutated,
         json,
     )
+}
+
+/// With NFS, Lustre or similar on the path to the anchor, none can exist, and none
+/// is needed: clean stages by path. Saying so as success keeps `degu init` from reading as a
+/// failure the reader has to fix.
+fn print_no_setup_needed(json: bool) -> Result<()> {
+    if json {
+        crate::output::stdoutln!(
+            "{}",
+            serde_json::json!({"action": ACTION, "status": "not_needed", "mutated": false})
+        )
+    } else {
+        crate::output::stdoutln!(
+            "No setup needed: the path to this account's anchor crosses a filesystem outside ext4, XFS and APFS, so clean stages by path instead of sealing. undo restores from the operation log."
+        )
+    }
 }
 
 /// The refusals, and the evidence that they ran, in a namespace of their own.

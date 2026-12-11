@@ -174,3 +174,27 @@ fn claim_failure_report_uses_the_unverified_destination() {
     );
     assert!(report.failed[0].1.contains("inspect the entry at"));
 }
+
+// Housekeeping deletes too. An aged marker in a root that cannot be locked stays, and
+// the same root with nothing to delete has nothing to report.
+#[test]
+fn housekeeping_needs_root_lock() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join(".degu-trash");
+    std::fs::create_dir(&root).unwrap();
+    let claims = crate::lifecycle::claims::prepare_claims_dir(&root).unwrap();
+    std::fs::create_dir(parent.path().join(".degu-trash.lock")).unwrap();
+    assert!(super::purge_expired_claims(&root).is_ok());
+
+    let marker = claims.join("0001");
+    let file = std::fs::File::create(&marker).unwrap();
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+    file.set_modified(long_ago).unwrap();
+    drop(file);
+    let error = super::purge_expired_claims(&root).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("trash root lock"),
+        "{error:#}"
+    );
+    assert!(marker.exists());
+}

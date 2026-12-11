@@ -59,6 +59,9 @@ fn op_record_for_test(record: TestRecord<'_>) -> OpRecord {
         reclamation_id: record.reclamation_id.map(str::to_string),
         expected_identity: None,
         destination_parent: None,
+        moved_by_path: false,
+        object_handle: None,
+        parent_handle: None,
         outcome: record.outcome,
     }
 }

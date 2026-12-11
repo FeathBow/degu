@@ -218,11 +218,40 @@ struct TrashVisit<'a> {
 }
 
 pub(crate) fn reconcile_pending_record(record: &OpRecord, entry: &Path) -> PendingState {
-    reconcile_pending_move(
-        identity_probe(&record.path),
-        identity_probe(entry),
-        record.expected_identity,
-    )
+    reconcile_pending(record, &record.path, entry)
+}
+
+fn reconcile_pending(record: &OpRecord, source: &Path, destination: &Path) -> PendingState {
+    let (source_probe, destination_probe) = (identity_probe(source), identity_probe(destination));
+    let expected = comparable_expected(
+        record,
+        [(source_probe, source), (destination_probe, destination)],
+    );
+    reconcile_pending_move(source_probe, destination_probe, expected)
+}
+
+/// What a pending record can be compared against on this node. An entry moved by
+/// path is held to [`OpRecord::pending_identifies`]: when the object found passes, its
+/// device and ctime are whatever they read now, since another client numbers devices
+/// for itself and a job still writing moves the ctime. When it does not, nothing can
+/// match, so the record stays ambiguous however the rest of the layout looks.
+fn comparable_expected(
+    record: &OpRecord,
+    probes: [(PendingProbe, &Path); 2],
+) -> Option<ObjectIdentity> {
+    let expected = record.expected_identity?;
+    if !record.moved_by_path {
+        return Some(expected);
+    }
+    let Some((observed, path)) = probes.into_iter().find_map(|(probe, path)| match probe {
+        PendingProbe::Present(identity) => Some((identity, path)),
+        _ => None,
+    }) else {
+        return Some(expected);
+    };
+    record
+        .pending_identifies(&observed, path)
+        .then_some(observed)
 }
 
 fn identity_probe(path: &Path) -> PendingProbe {
@@ -244,17 +273,13 @@ pub(crate) fn recorded_entry_state(record: &OpRecord, entry: &Path) -> RecordedE
     match ObjectIdentity::capture(entry) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => RecordedEntryState::Missing,
         Err(_) => RecordedEntryState::Ambiguous,
-        Ok(actual) if record.expected_identity == Some(actual) => RecordedEntryState::Match,
+        Ok(actual) if record.identifies(&actual, entry) => RecordedEntryState::Match,
         Ok(_) => RecordedEntryState::Ambiguous,
     }
 }
 
 fn reconcile_pending_restore(record: &OpRecord, entry: &Path) -> PendingState {
-    reconcile_pending_move(
-        identity_probe(entry),
-        identity_probe(&record.path),
-        record.expected_identity,
-    )
+    reconcile_pending(record, entry, &record.path)
 }
 
 pub(crate) fn probe_exists_no_follow(path: &Path) -> bool {

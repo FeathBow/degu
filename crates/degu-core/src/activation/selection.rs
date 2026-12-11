@@ -374,6 +374,10 @@ fn select_authority_pair_with(
 fn select_current_euid_authority_with(
     access: AnchorAccess,
 ) -> Result<AuthoritySelection, StoreActivationError> {
+    #[cfg(feature = "integration-test-anchor")]
+    if std::env::var_os(INTEGRATION_TEST_NO_ANCHOR_ENV).is_some() {
+        return Err(no_anchor_for_test());
+    }
     select_authority_pair_with(
         ActivationAnchorLocator::for_current_euid()?,
         ActivationAnchorLocator::for_current_euid_self()?,
@@ -721,6 +725,14 @@ pub(super) fn selection_for_locator_with(
     })
 }
 
+#[cfg(feature = "integration-test-anchor")]
+fn no_anchor_for_test() -> StoreActivationError {
+    StoreActivationError::NoAuthority {
+        system: PathBuf::from("/integration-test/system"),
+        self_managed: PathBuf::from("/integration-test/self"),
+    }
+}
+
 pub(super) fn production_authority_selection() -> Result<AuthoritySelection, StoreActivationError> {
     production_authority_selection_with(AnchorAccess::Exclusive)
 }
@@ -728,6 +740,10 @@ pub(super) fn production_authority_selection() -> Result<AuthoritySelection, Sto
 fn production_authority_selection_with(
     access: AnchorAccess,
 ) -> Result<AuthoritySelection, StoreActivationError> {
+    #[cfg(feature = "integration-test-anchor")]
+    if std::env::var_os(INTEGRATION_TEST_NO_ANCHOR_ENV).is_some() {
+        return Err(no_anchor_for_test());
+    }
     #[cfg(feature = "integration-test-anchor")]
     if let Some(path) = std::env::var_os(INTEGRATION_TEST_ANCHOR_ENV) {
         return selection_for_locator_with(
@@ -750,11 +766,121 @@ fn production_authority_selection_with(
 pub fn activate_current_euid_store(
     desired_store: &Path,
 ) -> Result<MutationStoreActivation, StoreActivationError> {
-    activate_authority_selection_with_probe(
-        production_authority_selection()?,
-        desired_store,
-        probe_desired_store_support,
-    )
+    let selection = match production_authority_selection() {
+        Err(error @ StoreActivationError::NoAuthority { .. }) => {
+            return match anchorless_route(desired_store) {
+                SessionRoute::ByPathAnchorless => {
+                    Ok(MutationStoreActivation::UnsupportedNeverActivated(
+                        UnsupportedNeverActivatedLease { _authorities: None },
+                    ))
+                }
+                SessionRoute::Stranded(store) => Err(StoreActivationError::StrandedStore { store }),
+                SessionRoute::Sealed | SessionRoute::ByPath => Err(error),
+            };
+        }
+        selection => selection?,
+    };
+    activate_authority_selection_with_probe(selection, desired_store, probe_desired_store_support)
+}
+
+/// What a mutation session in this environment would stand on, asked without
+/// locking or writing anything, so that a preview, a review and `doctor` give the
+/// answer the mutation will act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRoute {
+    /// An authority exists or can exist. Sealed staging decides, per location.
+    Sealed,
+    /// An authenticated, record-empty authority over a store that cannot be sealed.
+    ByPath,
+    /// No anchor can exist on this account's filesystems, and none of a store shows.
+    ByPathAnchorless,
+    /// No anchor can exist here, yet something of a store does. Not seeing an anchor
+    /// does not show one never existed, so this refuses rather than falling back.
+    Stranded(PathBuf),
+}
+
+/// See [`SessionRoute`].
+pub fn current_euid_route(desired_store: &Path) -> SessionRoute {
+    match production_authority_selection_with(AnchorAccess::ReadOnly) {
+        Ok(selection) => route_from(&selection, desired_store),
+        Err(StoreActivationError::NoAuthority { .. }) => anchorless_route(desired_store),
+        // Whatever this is, the mutation will report it.
+        Err(_) => SessionRoute::Sealed,
+    }
+}
+
+fn route_from(selection: &AuthoritySelection, desired_store: &Path) -> SessionRoute {
+    let unclaimed = selection.mode == ActivationAuthorityMode::SelfManaged
+        && selection.selected.claim.is_none();
+    if !unclaimed
+        && matches!(
+            selection.selected.state,
+            StoreActivationState::NeverActivated
+        )
+        && nearest_backend_refused(desired_store)
+    {
+        SessionRoute::ByPath
+    } else {
+        SessionRoute::Sealed
+    }
+}
+
+/// The desired store's backend, read from the nearest directory that exists: a
+/// preview runs on accounts whose state directory a clean has yet to create.
+fn nearest_backend_refused(desired_store: &Path) -> bool {
+    let mut parent = desired_store.parent();
+    while let Some(directory) = parent {
+        if let Ok(opened) = rustix::fs::open(
+            directory,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            return matches!(
+                crate::backend::certify_held_fd_backend(&opened),
+                Err(CertificationError::UnsupportedPlatform
+                    | CertificationError::UnsupportedFilesystem)
+            );
+        }
+        parent = directory.parent();
+    }
+    false
+}
+
+fn anchorless_route(desired_store: &Path) -> SessionRoute {
+    if !anchor_chain_unsupported() {
+        return SessionRoute::Sealed;
+    }
+    match std::fs::symlink_metadata(desired_store) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            SessionRoute::ByPathAnchorless
+        }
+        // Present, or not known to be absent. Neither shows it was never activated.
+        _ => SessionRoute::Stranded(desired_store.to_path_buf()),
+    }
+}
+
+/// Whether the self-managed anchor could never be created. Only a definite answer
+/// counts: an ancestor that could not be inspected is not one.
+fn anchor_chain_unsupported() -> bool {
+    #[cfg(feature = "integration-test-anchor")]
+    if std::env::var_os(INTEGRATION_TEST_NO_ANCHOR_ENV).is_some() {
+        return true;
+    }
+    let Ok(locator) = ActivationAnchorLocator::for_current_euid_self() else {
+        return false;
+    };
+    chain_rules_out_anchor(crate::seal::store::chain_leaves_certified(
+        locator.as_path(),
+    ))
+}
+
+/// A chain that could not be read says nothing, and neither does one that stayed on
+/// certified filesystems. Reading either as "no anchor could exist" would take an
+/// ordinary account off sealed staging.
+fn chain_rules_out_anchor(probe: Result<bool, StoreError>) -> bool {
+    matches!(probe, Ok(true))
 }
 
 pub(super) fn ensure_authority_claim(
@@ -829,4 +955,21 @@ where
         on_selected_published,
     )?;
     Ok(expected)
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn only_definite_chain_counts() {
+        assert!(chain_rules_out_anchor(Ok(true)));
+        assert!(!chain_rules_out_anchor(Ok(false)));
+        assert!(!chain_rules_out_anchor(Err(
+            StoreError::BackendInspection {
+                path: "/".into(),
+                reason: CertificationError::MountInfoMissing,
+            }
+        )));
+    }
 }

@@ -73,10 +73,10 @@ For datasets, checkpoints, and unknown large files, pair degu with a disk-usage 
 | Operation | Setup | Boundary |
 |---|---|---|
 | `scan`, `quota`, `clean -n` | none | read-only; dry-run creates no degu state |
-| degu-managed `clean`, `undo`, `trash purge` | `degu init` for self-managed authority, or optional administrator setup | runs without elevation; anchor, WAL, and each source/trash mount domain independently require a certified ext4/XFS/APFS backend |
+| degu-managed `clean`, `undo`, `trash purge` | `degu init` for self-managed authority, or optional administrator setup; none where the path to the anchor crosses another filesystem | runs without elevation; sealed staging needs the anchor, WAL, and each source/trash mount domain on a certified ext4/XFS/APFS backend, and a source anywhere else moves by path |
 | `reclaim uv` | explicit executable and cache root | irreversible tool-native mutation; no account anchor, degu trash, or undo |
 
-Unsupported filesystems never gain sealed authority. See the [safety model](docs/safety.md) for compatibility and recovery behavior.
+Unsupported filesystems never gain sealed authority. A source on one, such as NFS or Lustre, moves by path instead: `degu undo` restores it, but nothing holds the tree still while it moves. See the [safety model](docs/safety.md#staging-by-path) for compatibility and recovery behavior.
 
 ## Installation
 

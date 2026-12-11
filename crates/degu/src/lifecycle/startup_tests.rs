@@ -80,6 +80,7 @@ fn clean_lock_selects_forward_staging_for_restorable_and_direct_purge() {
     let restorable = MutationSession {
         lifecycle: Lifecycle::new(&ctx),
         _mutation_lock: lock,
+        _trash_root_locks: super::storage::TrashRootLocks::unlocked(),
         sealed_staging: None,
         forward_clean: true,
         authority_purged: std::collections::HashSet::new(),
@@ -91,6 +92,7 @@ fn clean_lock_selects_forward_staging_for_restorable_and_direct_purge() {
     let direct_purge = MutationSession {
         lifecycle: Lifecycle::new(&ctx),
         _mutation_lock: lock,
+        _trash_root_locks: super::storage::TrashRootLocks::unlocked(),
         sealed_staging: None,
         forward_clean: true,
         authority_purged: std::collections::HashSet::new(),
@@ -193,6 +195,7 @@ fn production_clean_reaches_verified_commit_outside_home_on_the_same_mount() {
     let mut session = MutationSession {
         lifecycle: Lifecycle::new(&ctx),
         _mutation_lock: lock,
+        _trash_root_locks: super::storage::TrashRootLocks::unlocked(),
         sealed_staging: Some(ActivatedReadyStagingEngine::from_ready_for_integration_test(ready)),
         forward_clean: true,
         authority_purged: std::collections::HashSet::new(),
@@ -267,6 +270,7 @@ fn production_clean_reaches_verified_commit_outside_home_on_the_same_mount() {
     let mut session = MutationSession {
         lifecycle: Lifecycle::new(&changed_ctx),
         _mutation_lock: lock,
+        _trash_root_locks: super::storage::TrashRootLocks::unlocked(),
         sealed_staging: Some(ActivatedReadyStagingEngine::from_ready_for_integration_test(ready)),
         forward_clean: true,
         authority_purged: std::collections::HashSet::new(),
@@ -407,6 +411,7 @@ fn production_clean_purge_consumes_authority_and_reaches_purged() {
     let mut session = MutationSession {
         lifecycle: Lifecycle::new(&ctx),
         _mutation_lock: lock,
+        _trash_root_locks: super::storage::TrashRootLocks::unlocked(),
         sealed_staging: Some(ActivatedReadyStagingEngine::from_ready_for_integration_test(ready)),
         forward_clean: true,
         authority_purged: std::collections::HashSet::new(),
@@ -494,6 +499,7 @@ fn forged_jsonl_mapping_cannot_steal_wal_undo_authority() {
     let mut session = MutationSession {
         lifecycle: Lifecycle::new(&ctx),
         _mutation_lock: lock,
+        _trash_root_locks: super::storage::TrashRootLocks::unlocked(),
         sealed_staging: Some(ActivatedReadyStagingEngine::from_ready_for_integration_test(ready)),
         forward_clean: false,
         authority_purged: std::collections::HashSet::new(),

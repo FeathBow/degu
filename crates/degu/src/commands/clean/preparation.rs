@@ -232,6 +232,7 @@ pub(super) fn prepare(args: CleanArgs, ui: Ui) -> Result<PreparedClean> {
     )?;
     let (planned, unrepresentable) = partition_representable(planned);
     let mut staging_preflight = request.settings.dry_run.then(|| {
+        let route = crate::lifecycle::account_route(&ctx);
         planned
             .iter()
             .map(|finding| {
@@ -239,6 +240,7 @@ pub(super) fn prepare(args: CleanArgs, ui: Ui) -> Result<PreparedClean> {
                     finding,
                     request.settings.purge,
                     request.scope.has_paths(),
+                    &route,
                 )
             })
             .collect::<Vec<_>>()

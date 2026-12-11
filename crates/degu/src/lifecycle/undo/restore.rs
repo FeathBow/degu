@@ -17,9 +17,10 @@ pub(super) fn restore_selection(
     log: &OperationLog,
     selection: UndoSelection,
     blocker: &dyn Fn(&Path) -> Option<String>,
+    anchorless: bool,
 ) -> Result<UndoReport> {
     let mut append = |record: &OpRecord| log.append(record);
-    restore_selection_with_blocker(selection, &mut append, blocker)
+    restore_selection_with_blocker(selection, &mut append, blocker, anchorless)
 }
 
 #[cfg(test)]
@@ -27,17 +28,19 @@ fn restore_selection_with_append(
     selection: UndoSelection,
     append: &mut dyn FnMut(&OpRecord) -> std::io::Result<()>,
 ) -> Result<UndoReport> {
-    restore_selection_with_blocker(selection, append, &|_| None)
+    restore_selection_with_blocker(selection, append, &|_| None, false)
 }
 
 fn restore_selection_with_blocker(
     selection: UndoSelection,
     append: &mut dyn FnMut(&OpRecord) -> std::io::Result<()>,
     blocker: &dyn Fn(&Path) -> Option<String>,
+    anchorless: bool,
 ) -> Result<UndoReport> {
     let mut run = RestoreRun {
         append,
         blocker,
+        anchorless,
         reclamation_id: selection.reclamation_id.clone(),
         report: UndoReport::new(selection.reclamation_id),
     };
@@ -56,6 +59,7 @@ fn restore_selection_with_blocker(
 struct RestoreRun<'a> {
     append: &'a mut dyn FnMut(&OpRecord) -> std::io::Result<()>,
     blocker: &'a dyn Fn(&Path) -> Option<String>,
+    anchorless: bool,
     reclamation_id: Option<String>,
     report: UndoReport,
 }
@@ -66,9 +70,32 @@ impl RestoreRun<'_> {
             .trash_entry
             .clone()
             .context("undo target missing trash entry")?;
+        // Before looking at the entry: a file's restore gives up the private name it
+        // came from, and it is only private while nobody else is working in this root.
+        if let Err(error) = super::super::storage::require_entry_lock(&trash_entry) {
+            self.report.failed.push(UndoFailedEntry {
+                path: target.path,
+                trash_entry,
+                reason: format!("{error:#}"),
+            });
+            return Ok(());
+        }
         let Some(identity) = self.capture_identity(&target, &trash_entry)? else {
             return Ok(());
         };
+        // The gate at the start of this session only listed the roots this account
+        // knows, and a log line can name another. Each entry answers for itself here.
+        if self.anchorless && !target.moved_by_path {
+            self.report.failed.push(UndoFailedEntry {
+                path: target.path,
+                reason: format!(
+                    "{} was not staged by path, so it may be sealed, and no anchor can exist on this account's filesystems to authenticate it",
+                    trash_entry.display()
+                ),
+                trash_entry,
+            });
+            return Ok(());
+        }
         if let Some(reason) = (self.blocker)(&trash_entry) {
             self.report.failed.push(UndoFailedEntry {
                 path: target.path,
@@ -95,6 +122,8 @@ impl RestoreRun<'_> {
             trash_entry: &trash_entry,
             original: &target.path,
             destination_parent: target.destination_parent,
+            moved_by_path: target.moved_by_path,
+            parent_handle: target.parent_handle.as_ref(),
         });
         let outcome = restore_outcome(&restore);
         let final_append = self.append_record(RestoreAppend {
@@ -120,7 +149,7 @@ impl RestoreRun<'_> {
     ) -> Result<Option<EntryIdentity>> {
         match EntryIdentity::capture(trash_entry) {
             Ok(identity) => {
-                if !recorded_authorizes(target, &identity) {
+                if !target.authorizes(&identity.oplog_identity(), trash_entry) {
                     self.report
                         .ambiguous
                         .push(ambiguous_undo_entry(target.clone())?);
@@ -238,17 +267,6 @@ struct RestoreAttempt {
 /// records demand the exact recorded identity; an interrupted `Pending` stage
 /// accepts the same object whose ctime the stage rename bumped; a record with
 /// no identity cannot authorize anything.
-fn recorded_authorizes(target: &OpRecord, current: &EntryIdentity) -> bool {
-    let Some(recorded) = target.expected_identity else {
-        return false;
-    };
-    match target.outcome {
-        OpOutcome::Ok => current.oplog_identity() == recorded,
-        OpOutcome::Pending => current.oplog_identity().same_object(&recorded),
-        OpOutcome::Failed { .. } => false,
-    }
-}
-
 fn ambiguous_undo_entry(record: OpRecord) -> Result<UndoAmbiguousEntry> {
     let trash_entry = record
         .trash_entry
@@ -283,6 +301,8 @@ struct RestoreEntry<'a> {
     trash_entry: &'a Path,
     original: &'a Path,
     destination_parent: Option<ObjectIdentity>,
+    moved_by_path: bool,
+    parent_handle: Option<&'a degu_core::oplog::ObjectHandle>,
 }
 
 fn restore_entry(request: RestoreEntry<'_>) -> std::result::Result<(), RestoreFailure> {
@@ -297,9 +317,28 @@ fn restore_entry(request: RestoreEntry<'_>) -> std::result::Result<(), RestoreFa
     };
     degu_walk::validate_single_mount_tree(request.trash_entry)
         .map_err(|error| RestoreFailure::at_trash_source(request.trash_entry, error))?;
-    request
-        .identity
-        .rename_verified_into_parent(request.trash_entry, request.original, destination_parent)
+    let moved = match (request.moved_by_path, request.parent_handle) {
+        (true, Some(parent_handle)) => request.identity.rename_by_path_into_parent(
+            request.trash_entry,
+            request.original,
+            parent_handle,
+        ),
+        // Device and inode are all there would be to go on, and a directory that took
+        // over the inode has those. Staging refuses this now, so only an old or
+        // rewritten record gets here.
+        (true, None) => {
+            return Err(RestoreFailure::unauthenticated_parent(
+                request.original,
+                request.trash_entry,
+            ));
+        }
+        (false, _) => request.identity.rename_verified_into_parent(
+            request.trash_entry,
+            request.original,
+            destination_parent,
+        ),
+    };
+    moved
         .map(|_| ())
         .map_err(|error| RestoreFailure::from_rename(request.trash_entry, error))
 }

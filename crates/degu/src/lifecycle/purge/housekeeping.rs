@@ -25,6 +25,9 @@ pub(super) fn purge_expired_claims(root: &Path) -> Result<()> {
         let path = entry.path();
         let expected = ObjectIdentity::from_metadata(&metadata);
         if fallback_mtime_age(&metadata, now) >= TRASH_TTL {
+            // Only once there is something to delete: a root that merely cannot be
+            // locked, with nothing to do in it, is no reason to report a failure.
+            crate::lifecycle::storage::require_root_lock(root)?;
             trash.purge_entry_verified(&path, expected)?;
         }
     }

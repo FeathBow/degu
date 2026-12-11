@@ -30,9 +30,15 @@ pub(crate) fn undo_group(
     engine: Option<&mut ReadyStagingEngine>,
     blocker: &dyn Fn(&Path) -> Option<String>,
     wanted: Option<&str>,
+    anchorless: bool,
 ) -> Result<Option<UndoReport>> {
     let log = OperationLog::new(ctx);
-    let records = log.read()?;
+    // With no anchor, these lines are all that says what may be restored.
+    let records = if anchorless {
+        log.read_strict()?
+    } else {
+        log.read()?
+    };
     let legacy_selection = match wanted {
         // Finding the named group is not the same as being able to undo it: a
         // group whose staging never moved is still recorded, and acting on it
@@ -50,7 +56,27 @@ pub(crate) fn undo_group(
         .map(sealed_undoable_groups)
         .unwrap_or_default();
 
+    // Asked for nothing in particular, undo restores the newest group, whichever
+    // authority holds it. Going to the WAL first would skip a newer group moved by
+    // path and restore an older sealed one instead.
+    let newest_sealed = engine.as_deref().and_then(|engine| {
+        engine
+            .production_entries()
+            .iter()
+            .rev()
+            .find(|entry| sealed_undo_active(entry.state()))
+            .map(|entry| entry.reclamation_id().to_owned())
+    });
+    let log_group_first = wanted.is_none()
+        && log_group_is_newer(
+            &records,
+            legacy_selection
+                .as_ref()
+                .and_then(|selection| selection.reclamation_id.as_deref()),
+            newest_sealed.as_deref(),
+        );
     if let Some(engine) = engine
+        && !log_group_first
         && let Some(report) = undo_group_verified(ctx, &log, &records, engine, wanted)?
     {
         return Ok(Some(report));
@@ -68,9 +94,41 @@ pub(crate) fn undo_group(
         .unwrap_or_else(|| "-".to_string());
     let span = tracing::info_span!(target: "degu", "undo", reclamation_id = %reclamation_label);
     let _guard = span.enter();
-    let report = restore_selection(&log, selection, blocker)?;
+    let report = restore_selection(&log, selection, blocker, anchorless)?;
     trace_summary(&report, &reclamation_label);
     Ok(Some(report))
+}
+
+/// Whether the log group is one moved by path that staged after the sealed one. Both
+/// are in this log, in the order they happened under the mutation lock, which no
+/// node's clock can get wrong.
+///
+/// Only a group moved by path can go first: it has no other authority to wait for. A
+/// group the log merely names, with no such marker, must not hide the WAL's, and one
+/// that lacks a line in the log leaves the WAL's first, as does the other half of one
+/// clean: that pair restores sealed first, by rule.
+fn log_group_is_newer(
+    records: &[degu_core::oplog::OpRecord],
+    log_group: Option<&str>,
+    sealed_group: Option<&str>,
+) -> bool {
+    let (Some(log_group), Some(sealed_group)) = (log_group, sealed_group) else {
+        return false;
+    };
+    if log_group == sealed_group || log_group == format!("{sealed_group}-path") {
+        return false;
+    }
+    let appended = |group: &str, by_path: bool| {
+        records.iter().rposition(|record| {
+            record.action == degu_core::oplog::OpAction::Trash
+                && record.reclamation_id.as_deref() == Some(group)
+                && (record.moved_by_path || !by_path)
+        })
+    };
+    matches!(
+        (appended(log_group, true), appended(sealed_group, false)),
+        (Some(log), Some(sealed)) if log > sealed
+    )
 }
 
 fn undo_group_verified(
@@ -134,6 +192,14 @@ fn undo_group_verified(
     let mut recovery_blocked = false;
     for (entry, anchor) in group {
         let (original, trash_entry) = projected_paths(&anchor, entry);
+        if let Err(error) = super::storage::require_entry_lock(&trash_entry) {
+            report.failed.push(UndoFailedEntry {
+                path: original,
+                trash_entry,
+                reason: format!("{error:#}"),
+            });
+            continue;
+        }
         if entry.state() == TransactionState::UndoConflict {
             report.ambiguous.push(UndoAmbiguousEntry {
                 path: original,
@@ -393,6 +459,79 @@ fn trace_summary(report: &UndoReport, reclamation_label: &str) {
 
 #[cfg(test)]
 mod tests {
+    fn staged(group: &str) -> degu_core::oplog::OpRecord {
+        let moved_by_path = group.ends_with("-path");
+        degu_core::oplog::OpRecord {
+            ts: String::new(),
+            tool_version: String::new(),
+            command: "clean".into(),
+            action: degu_core::oplog::OpAction::Trash,
+            path: "/source".into(),
+            bytes_allocated: 0,
+            inodes: 0,
+            trash_entry: None,
+            reclamation_id: Some(group.into()),
+            expected_identity: None,
+            destination_parent: None,
+            moved_by_path,
+            object_handle: None,
+            parent_handle: None,
+            outcome: OpOutcome::Ok,
+        }
+    }
+
+    // The ids say the opposite of the log: a node with a slow clock staged later.
+    #[test]
+    fn log_order_beats_clock() {
+        use super::log_group_is_newer;
+        let records = [staged("900-1"), staged("100-2-path")];
+        assert!(log_group_is_newer(
+            &records,
+            Some("100-2-path"),
+            Some("900-1")
+        ));
+        let records = [staged("100-2-path"), staged("900-1")];
+        assert!(!log_group_is_newer(
+            &records,
+            Some("100-2-path"),
+            Some("900-1")
+        ));
+    }
+
+    #[test]
+    fn missing_group_keeps_wal_first() {
+        use super::log_group_is_newer;
+        let records = [staged("100-1-path")];
+        assert!(!log_group_is_newer(
+            &records,
+            Some("100-1-path"),
+            Some("900-9")
+        ));
+        assert!(!log_group_is_newer(&records, None, Some("900-9")));
+        assert!(!log_group_is_newer(&records, Some("100-1-path"), None));
+    }
+
+    // Only a group moved by path has no other authority to wait for. Anything else
+    // the log names must not get in front of the WAL's group.
+    #[test]
+    fn unmarked_group_keeps_wal_first() {
+        use super::log_group_is_newer;
+        let records = [staged("900-1"), staged("950-2")];
+        assert!(!log_group_is_newer(&records, Some("950-2"), Some("900-1")));
+    }
+
+    // One clean's two groups restore sealed first, by rule, whatever their order.
+    #[test]
+    fn one_clean_restores_sealed_first() {
+        use super::log_group_is_newer;
+        let records = [staged("100-1"), staged("100-1-path")];
+        assert!(!log_group_is_newer(
+            &records,
+            Some("100-1-path"),
+            Some("100-1")
+        ));
+    }
+
     use super::*;
     use degu_core::oplog::{OpAction, OpRecord};
 
@@ -429,6 +568,9 @@ mod tests {
             reclamation_id: Some("group".into()),
             expected_identity: None,
             destination_parent: None,
+            moved_by_path: false,
+            object_handle: None,
+            parent_handle: None,
             outcome: OpOutcome::Ok,
         }
     }

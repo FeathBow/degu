@@ -12,6 +12,7 @@ pub(crate) struct StageRequest<'a> {
     pub(crate) finding: &'a Finding,
     pub(crate) identity: &'a EntryIdentity,
     pub(crate) entry: PathBuf,
+    pub(crate) moved_by_path: bool,
     pub(crate) reclamation_id: &'a str,
 }
 
@@ -116,6 +117,30 @@ pub(in crate::lifecycle::stage) fn stage_finding_with_log(
         }
     };
 
+    // Taken before the move, which does not change them: a handle outlives a rename
+    // and a late write, so it is what later tells this object from a successor.
+    let (object_handle, parent_handle) = if request.moved_by_path {
+        let source = request.finding.path();
+        let object_handle = degu_core::oplog::ObjectHandle::capture(source);
+        let parent_handle = source
+            .parent()
+            .and_then(crate::lifecycle::identity::parent_handle);
+        // With no way to tell this directory from a later one, an undo would have to
+        // refuse. Better to say so now, while the tree is still where it was.
+        if parent_handle.is_none() {
+            let reason = release_failed_reservation(
+                &request,
+                format!(
+                    "the filesystem of {} gives no file handle or birth time, so a later undo could not tell its directory from a new one at that path; nothing was moved",
+                    request.finding.path().display()
+                ),
+            );
+            return StageOutcome::terminal(CleanExecution::stage_failed(request.finding, reason));
+        }
+        (object_handle, parent_handle)
+    } else {
+        (None, None)
+    };
     let pending = trash_record(TrashRecord {
         finding: request.finding,
         path: request.finding.path(),
@@ -124,6 +149,9 @@ pub(in crate::lifecycle::stage) fn stage_finding_with_log(
         reclamation_id: Some(request.reclamation_id.to_string()),
         expected_identity: Some(request.identity.oplog_identity()),
         destination_parent: Some(destination_parent),
+        moved_by_path: request.moved_by_path,
+        object_handle: object_handle.clone(),
+        parent_handle: parent_handle.clone(),
     });
     if let Err(err) = append(&pending) {
         let reason = release_failed_reservation(
@@ -142,6 +170,9 @@ pub(in crate::lifecycle::stage) fn stage_finding_with_log(
         reclamation_id: Some(request.reclamation_id.to_string()),
         expected_identity: clean_op_identity(&outcome),
         destination_parent: clean_op_destination_parent(&outcome),
+        moved_by_path: request.moved_by_path,
+        object_handle,
+        parent_handle,
     });
     if let Err(err) = append(&final_record) {
         return append_failure(&request, outcome, err);
@@ -362,6 +393,9 @@ pub(crate) fn record_clean_failure(request: CleanFailure<'_>) -> CleanExecution 
         reclamation_id: request.reclamation_id,
         expected_identity: None,
         destination_parent: None,
+        moved_by_path: false,
+        object_handle: None,
+        parent_handle: None,
     });
     let reason = match request.log.append(&record) {
         Ok(()) => request.reason,

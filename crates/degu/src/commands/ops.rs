@@ -211,6 +211,9 @@ mod tests {
             reclamation_id: None,
             expected_identity: None,
             destination_parent: None,
+            moved_by_path: false,
+            object_handle: None,
+            parent_handle: None,
             outcome: OpOutcome::Failed {
                 reason: "failure\treason".to_owned(),
             },

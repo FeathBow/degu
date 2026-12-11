@@ -20,6 +20,7 @@ const CHECK_ID: &str = "account_readiness";
 #[serde(rename_all = "snake_case")]
 enum ReadinessStatus {
     Ready,
+    PathBased,
     Missing,
     SplitAuthority,
     RecoveryRequired,
@@ -30,12 +31,13 @@ enum ReadinessStatus {
 
 impl ReadinessStatus {
     fn is_ready(self) -> bool {
-        self == Self::Ready
+        matches!(self, Self::Ready | Self::PathBased)
     }
 
     fn as_str(self) -> &'static str {
         match self {
             Self::Ready => "ready",
+            Self::PathBased => "path_based",
             Self::Missing => "missing",
             Self::SplitAuthority => "split_authority",
             Self::RecoveryRequired => "recovery_required",
@@ -240,6 +242,30 @@ impl DoctorReport {
         }
     }
 
+    /// This account's anchor path is on a filesystem that cannot hold one, so no
+    /// setup could change anything and there is nothing to fix.
+    fn path_based(error: &StoreActivationError) -> Self {
+        Self {
+            status: ReadinessStatus::PathBased,
+            reason: Some(
+                "the path to this account's anchor crosses a filesystem outside ext4, XFS and APFS, so clean stages by path instead of sealing; undo restores from the operation log and no setup is needed",
+            ),
+            remediation: None,
+            ..Self::failed(error)
+        }
+    }
+
+    /// No anchor can exist here, but something of a sealed store shows, and not
+    /// seeing an anchor does not show one never existed.
+    fn stranded(error: &StoreActivationError) -> Self {
+        Self {
+            status: ReadinessStatus::RecoveryRequired,
+            reason: Some(STRANDED_REASON),
+            remediation: Some(STRANDED_REMEDIATION),
+            ..Self::failed(error)
+        }
+    }
+
     fn failed(error: &StoreActivationError) -> Self {
         let classification = classify_error(error);
         Self {
@@ -266,8 +292,25 @@ impl DoctorReport {
 }
 
 pub(crate) fn run(json: bool) -> Result<()> {
-    let report = DoctorReport::of_inspection(inspect_euid_authority());
+    let report = match inspect_euid_authority() {
+        Err(error @ StoreActivationError::NoAuthority { .. }) => no_authority_report(&error),
+        inspection => DoctorReport::of_inspection(inspection),
+    };
     finish_report(&report, print_report(&report, json))
+}
+
+/// Missing authority means different things depending on what a mutation here would
+/// stand on, so this asks the question the mutation asks.
+fn no_authority_report(error: &StoreActivationError) -> DoctorReport {
+    use crate::lifecycle::AccountRoute;
+    let Ok(ctx) = degu_core::ecosystem::DetectCtx::from_process() else {
+        return DoctorReport::failed(error);
+    };
+    match crate::lifecycle::account_route(&ctx) {
+        AccountRoute::Anchorless | AccountRoute::ByPath => DoctorReport::path_based(error),
+        AccountRoute::Stranded(_) => DoctorReport::stranded(error),
+        AccountRoute::Sealed => DoctorReport::failed(error),
+    }
 }
 
 fn finish_report(report: &DoctorReport, print_result: Result<()>) -> Result<()> {
@@ -451,8 +494,16 @@ fn uncertain_selection() -> FailureClassification {
     )
 }
 
+const STRANDED_REASON: &str = "this account's filesystems cannot hold an anchor, but a sealed store is visible or something in the trash cannot be shown to have been staged by path, so nothing can authenticate it";
+const STRANDED_REMEDIATION: &str = "stop mutation and inspect the store and the trash; check whether another environment holds this account's anchor";
+
 fn classify_error(error: &StoreActivationError) -> FailureClassification {
     match error {
+        StoreActivationError::StrandedStore { .. } => FailureClassification::new(
+            ReadinessStatus::RecoveryRequired,
+            STRANDED_REASON,
+            STRANDED_REMEDIATION,
+        ),
         StoreActivationError::NoAuthority {
             system,
             self_managed,
@@ -672,6 +723,21 @@ fn backend_name(backend: CertifiedLocalBackend) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn path_based_is_ready() {
+        let report = super::DoctorReport::path_based(&super::StoreActivationError::NoAuthority {
+            system: "/system".into(),
+            self_managed: "/self".into(),
+        });
+        assert!(report.status.is_ready());
+        assert_eq!(report.status.as_str(), "path_based");
+        assert!(report.remediation.is_none());
+        assert_eq!(
+            report.self_managed_path.as_deref(),
+            Some(std::path::Path::new("/self"))
+        );
+    }
+
     use super::*;
     use std::path::Path;
 

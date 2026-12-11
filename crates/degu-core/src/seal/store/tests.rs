@@ -927,3 +927,24 @@ fn settled_read_gives_up() {
     assert!(answer.is_err());
     assert_eq!(reads, UNLEASED_READ_ATTEMPTS);
 }
+
+#[test]
+fn backend_refusal_is_definite() {
+    use crate::backend::{CertificationError, CertifiedLocalBackend};
+    let path = Path::new("/");
+    assert!(!backend_refused(Ok(CertifiedLocalBackend::Ext4), path).unwrap());
+    assert!(backend_refused(Err(CertificationError::UnsupportedFilesystem), path).unwrap());
+    assert!(backend_refused(Err(CertificationError::UnsupportedPlatform), path).unwrap());
+    // Could not tell is not "unsupported": it must not open the path-based route.
+    assert!(backend_refused(Err(CertificationError::MountInfoMissing), path).is_err());
+}
+
+// A chain that runs out names nothing below the part that exists. The tail of this
+// path does not exist, so the walk has only the real directories above it to ask.
+#[test]
+fn chain_stops_at_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let above = chain_leaves_certified(dir.path()).unwrap();
+    let below = chain_leaves_certified(&dir.path().join("absent/deeper")).unwrap();
+    assert_eq!(above, below);
+}

@@ -135,7 +135,15 @@ fn print_selected(prepared: &PreparedClean) -> Result<()> {
         print_selection_summary(prepared, stats, &assessed_owned)?;
         print_selected_group(prepared, DispositionMode::Eligible)?;
         print_selected_group(prepared, DispositionMode::OptIn)?;
-        if prepared.settings.dry_run {
+        let by_path = assessed
+            .iter()
+            .filter(|finding| {
+                prepared
+                    .preview_assessment(finding)
+                    .is_some_and(|assessment| assessment.is_path_based())
+            })
+            .count();
+        if prepared.settings.dry_run && by_path < assessed.len() {
             stdoutln!(
                 "{}",
                 prepared.settings.ui.toned_prose(
@@ -143,6 +151,15 @@ fn print_selected(prepared: &PreparedClean) -> Result<()> {
                     "Tree policy metadata assessed; source-parent seal, regular-file content reads, and runtime checks remain for execution.",
                     Tone::Secondary,
                 )
+            )?;
+        }
+        if by_path != 0 {
+            let note = format!(
+                "{by_path} location(s) move by path: their filesystem cannot be sealed, so a job writing there can still change them while they move. undo restores from the operation log."
+            );
+            stdoutln!(
+                "{}",
+                prepared.settings.ui.toned_prose(0, &note, Tone::Secondary)
             )?;
         }
         let internal_hard_link_items = assessed

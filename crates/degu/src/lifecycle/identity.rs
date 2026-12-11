@@ -115,6 +115,36 @@ impl EntryIdentity {
                 parent: parent.to_path_buf(),
                 error,
             })?;
+        self.move_into_parent(source, destination, &parent_fd, &basename)
+    }
+
+    /// [`Self::rename_verified_into_parent`] for an entry moved by path. Its parent
+    /// is held to its generation, a file handle where there is one: another node of a
+    /// network filesystem numbers the mount differently, the handle is the same on all
+    /// of them, and either one still differs for a directory that took over the inode.
+    pub(crate) fn rename_by_path_into_parent(
+        &self,
+        source: &Path,
+        destination: &Path,
+        parent_handle: &degu_core::oplog::ObjectHandle,
+    ) -> Result<Self, RenameFailure> {
+        let (parent, basename) = split_destination(destination).map_err(RenameFailure::Source)?;
+        let parent_fd = open_parent_by_handle(parent, parent_handle).map_err(|error| {
+            RenameFailure::UnauthenticatedParent {
+                parent: parent.to_path_buf(),
+                error,
+            }
+        })?;
+        self.move_into_parent(source, destination, &parent_fd, &basename)
+    }
+
+    fn move_into_parent(
+        &self,
+        source: &Path,
+        destination: &Path,
+        parent_fd: &rustix::fd::OwnedFd,
+        basename: &std::ffi::OsStr,
+    ) -> Result<Self, RenameFailure> {
         // The source recheck sits after parent authentication, which resolves
         // and opens paths and is not constant time: a source swapped during it
         // would otherwise be renamed into the authenticated destination.
@@ -125,7 +155,7 @@ impl EntryIdentity {
                 "before the move",
             )));
         }
-        rename_into_noreplace(source, &parent_fd, &basename).map_err(RenameFailure::Source)?;
+        rename_into_noreplace(source, parent_fd, basename).map_err(RenameFailure::Source)?;
         let moved = Self::capture(destination)
             .map_err(|error| unverified_destination(source, destination, Some(error)))?;
         if !self.same_object(&moved) {
@@ -196,16 +226,139 @@ fn identity_changed(path: &Path, phase: &str) -> io::Error {
     )
 }
 
+/// Moves `source` to a name inside degu's own trash, which nothing else writes.
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
+    rename_with_flag(rustix::fs::CWD, source, rustix::fs::CWD, destination)
+        .unwrap_or_else(|| rename_if_absent(rustix::fs::CWD, source, rustix::fs::CWD, destination))
+}
+
+/// Asks the kernel for an atomic no-replace rename. `None` means this filesystem
+/// has no such thing: NFS, Lustre, CephFS and BeeGFS clients refuse every rename
+/// flag with `EINVAL`, and what stands in for it depends on who else can touch the
+/// names involved, so the caller decides. Neither stand-in is atomic.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn rename_with_flag<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
+    source_dir: S,
+    source: &Path,
+    destination_dir: D,
+    destination: &Path,
+) -> Option<io::Result<()>> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("DEGU_INTEGRATION_TEST_NO_RENAME_FLAG").is_some() {
+        return None;
+    }
+    match rustix::fs::renameat_with(
+        &source_dir,
         source,
-        rustix::fs::CWD,
+        &destination_dir,
         destination,
         rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        Err(error)
+            if flag_refused(
+                error,
+                destination_cannot_seal(&destination_dir, destination),
+            ) =>
+        {
+            None
+        }
+        other => Some(other.map_err(io::Error::from)),
+    }
+}
+
+/// `EINVAL` is also what moving a directory into itself returns, so on a filesystem
+/// that takes the flag it stays the error it is. Only where the flag is known not
+/// to work is it read as the flag being refused.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn flag_refused(error: rustix::io::Errno, cannot_seal: bool) -> bool {
+    use rustix::io::Errno;
+    cannot_seal && matches!(error, Errno::INVAL | Errno::NOSYS | Errno::NOTSUP)
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn destination_cannot_seal<D: rustix::fd::AsFd>(destination_dir: D, destination: &Path) -> bool {
+    use degu_core::backend::CertificationError;
+    use rustix::fs::{Mode, OFlags};
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(parent) = rustix::fs::openat(
+        destination_dir,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    matches!(
+        degu_core::backend::certify_held_fd_backend(&parent),
+        Err(CertificationError::UnsupportedFilesystem | CertificationError::UnsupportedPlatform)
     )
-    .map_err(io::Error::from)
+}
+
+/// Look, then rename, for a destination in degu's own trash, under the locks a
+/// session holds there. There is no unlink, so if `source` is swapped first, the
+/// rename takes the replacement into the trash, where it stays and the caller's
+/// identity comparison reports it, rather than destroying anything.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn rename_if_absent<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
+    source_dir: S,
+    source: &Path,
+    destination_dir: D,
+    destination: &Path,
+) -> io::Result<()> {
+    use rustix::fs::AtFlags;
+    use rustix::io::Errno;
+    match rustix::fs::statat(&destination_dir, destination, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => return Err(Errno::EXIST.into()),
+        Err(Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    rustix::fs::renameat(source_dir, source, destination_dir, destination)
+        .map_err(not_empty_is_taken)
+}
+
+/// For a restore: the source is in degu's private trash and the destination is a
+/// path other programs use, where a cache tool may recreate the name at any moment.
+/// `link` fails on a taken name for anything but a directory, and the unlink that
+/// follows can only reach the private source. A directory cannot be linked, and a
+/// plain rename already refuses any destination with something in it, so there is
+/// nothing to gain from claiming the name first. What remains is the instant between
+/// looking and renaming: an empty directory that appears there is replaced.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn restore_without_flag<S: rustix::fd::AsFd, D: rustix::fd::AsFd>(
+    source_dir: S,
+    source: &Path,
+    destination_dir: D,
+    destination: &Path,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, FileType};
+    let observed = rustix::fs::statat(&source_dir, source, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(observed.st_mode) == FileType::Directory {
+        return rename_if_absent(source_dir, source, destination_dir, destination);
+    }
+    rustix::fs::linkat(
+        &source_dir,
+        source,
+        &destination_dir,
+        destination,
+        AtFlags::empty(),
+    )?;
+    // Not a deletion: the object just gained the destination name, and this retires
+    // the other one, which is what a rename does in one step.
+    #[allow(clippy::disallowed_methods)]
+    rustix::fs::unlinkat(&source_dir, source, AtFlags::empty()).map_err(io::Error::from)
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn not_empty_is_taken(error: rustix::io::Errno) -> io::Error {
+    use rustix::io::Errno;
+    io::Error::from(match error {
+        Errno::NOTEMPTY => Errno::EXIST,
+        other => other,
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
@@ -273,6 +426,42 @@ pub(in crate::lifecycle) fn open_parent_verified(
     Ok(fd)
 }
 
+/// The generation of the directory `logical_parent` leads to, following symlinks the
+/// way a restore will.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) fn parent_handle(logical_parent: &Path) -> Option<degu_core::oplog::ObjectHandle> {
+    let fd = open_directory_following(logical_parent).ok()?;
+    degu_core::oplog::ObjectHandle::directory_generation(&fd)
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+pub(crate) fn parent_handle(_logical_parent: &Path) -> Option<degu_core::oplog::ObjectHandle> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn open_parent_by_handle(
+    logical_parent: &Path,
+    expected: &degu_core::oplog::ObjectHandle,
+) -> io::Result<rustix::fd::OwnedFd> {
+    let fd = open_directory_following(logical_parent)?;
+    if degu_core::oplog::ObjectHandle::directory_generation(&fd).as_ref() != Some(expected) {
+        return Err(identity_changed(logical_parent, "since it was staged"));
+    }
+    Ok(fd)
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn open_parent_by_handle(
+    _logical_parent: &Path,
+    _expected: &degu_core::oplog::ObjectHandle,
+) -> io::Result<rustix::fd::OwnedFd> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "verified parent open is supported only on Linux and macOS",
+    ))
+}
+
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 pub(in crate::lifecycle) fn open_parent_verified(
     _logical_parent: &Path,
@@ -290,14 +479,9 @@ fn rename_into_noreplace(
     parent_fd: &rustix::fd::OwnedFd,
     basename: &std::ffi::OsStr,
 ) -> io::Result<()> {
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        source,
-        parent_fd,
-        basename,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .map_err(io::Error::from)
+    rename_with_flag(rustix::fs::CWD, source, parent_fd, Path::new(basename)).unwrap_or_else(|| {
+        restore_without_flag(rustix::fs::CWD, source, parent_fd, Path::new(basename))
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
@@ -394,14 +578,9 @@ fn rename_from_parent_noreplace(
     basename: &std::ffi::OsStr,
     destination: &Path,
 ) -> io::Result<()> {
-    rustix::fs::renameat_with(
-        parent_fd,
-        basename,
-        rustix::fs::CWD,
-        destination,
-        rustix::fs::RenameFlags::NOREPLACE,
+    rename_with_flag(parent_fd, Path::new(basename), rustix::fs::CWD, destination).unwrap_or_else(
+        || rename_if_absent(parent_fd, Path::new(basename), rustix::fs::CWD, destination),
     )
-    .map_err(io::Error::from)
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
@@ -419,8 +598,196 @@ fn rename_from_parent_noreplace(
 #[cfg(test)]
 mod tests {
     use super::{EntryIdentity, RenameFailure, unverified_destination};
+    use rustix::fs::CWD;
+    use std::os::unix::fs::MetadataExt;
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     use std::os::unix::fs::PermissionsExt;
+
+    // The kernel here takes the flag, so these drive the fallback directly.
+    #[test]
+    fn claiming_moves_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, destination) = (root.path().join("source"), root.path().join("destination"));
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("file"), b"kept").unwrap();
+        let before = std::fs::metadata(&source).unwrap();
+        super::restore_without_flag(CWD, &source, CWD, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(destination.join("file")).unwrap(), b"kept");
+        // The move has to be the source itself, not a copy into the placeholder.
+        assert_eq!(std::fs::metadata(&destination).unwrap().ino(), before.ino());
+    }
+
+    #[test]
+    fn claiming_moves_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, destination) = (root.path().join("source"), root.path().join("destination"));
+        std::fs::write(&source, b"kept").unwrap();
+        super::restore_without_flag(CWD, &source, CWD, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn claiming_moves_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, destination) = (root.path().join("source"), root.path().join("destination"));
+        std::os::unix::fs::symlink("no-such-target", &source).unwrap();
+        super::restore_without_flag(CWD, &source, CWD, &destination).unwrap();
+        assert!(source.symlink_metadata().is_err());
+        assert_eq!(
+            std::fs::read_link(&destination).unwrap().to_str(),
+            Some("no-such-target")
+        );
+    }
+
+    // A taken name refuses each kind of source and moves nothing.
+    #[test]
+    fn claiming_refuses_taken() {
+        let root = tempfile::tempdir().unwrap();
+        let taken = root.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        let directory = root.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"kept").unwrap();
+        for source in [&directory, &file] {
+            let error = super::restore_without_flag(CWD, source, CWD, &taken).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists,
+                "{source:?}"
+            );
+            assert!(source.exists());
+        }
+        assert_eq!(std::fs::read_dir(&taken).unwrap().count(), 0);
+    }
+
+    // A name that shows up with something in it stays: a plain rename refuses it,
+    // and the caller hears the name is taken.
+    #[test]
+    fn nonempty_destination_refuses() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, destination) = (root.path().join("source"), root.path().join("destination"));
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("theirs"), b"theirs").unwrap();
+        let error = rustix::fs::renameat(CWD, &source, CWD, &destination)
+            .map_err(super::not_empty_is_taken)
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(source.is_dir());
+        assert_eq!(
+            std::fs::read(destination.join("theirs")).unwrap(),
+            b"theirs"
+        );
+    }
+
+    // A taken name is refused for each kind of object: a file by the link, and a
+    // directory by the look before the rename, which an empty directory would pass.
+    #[test]
+    fn restore_refuses_taken() {
+        let root = tempfile::tempdir().unwrap();
+        let taken = root.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        let (directory, file) = (root.path().join("directory"), root.path().join("file"));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(&file, b"mine").unwrap();
+        for source in [&directory, &file] {
+            let error = super::restore_without_flag(CWD, source, CWD, &taken).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists,
+                "{source:?}"
+            );
+            assert!(source.symlink_metadata().is_ok());
+        }
+        assert_eq!(std::fs::read_dir(&taken).unwrap().count(), 0);
+    }
+
+    // A file gains the new name and loses the private one, keeping its inode. So
+    // does a symlink, which the move must not follow.
+    #[test]
+    fn restore_moves_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::write(&target, b"target").unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"mine").unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let directory = root.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        for source in [&file, &link, &directory] {
+            let inode = source.symlink_metadata().unwrap().ino();
+            let destination = source.with_extension("restored");
+            super::restore_without_flag(CWD, source, CWD, &destination).unwrap();
+            assert!(source.symlink_metadata().is_err(), "{source:?}");
+            assert_eq!(destination.symlink_metadata().unwrap().ino(), inode);
+        }
+        assert!(
+            root.path()
+                .join("link.restored")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+    }
+
+    // A directory restores by rename, keeping its inode, with no placeholder left
+    // behind when the source turns out to be gone.
+    #[test]
+    fn failed_restore_leaves_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, destination) = (root.path().join("absent"), root.path().join("destination"));
+        let error = super::restore_without_flag(CWD, &source, CWD, &destination).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!destination.exists());
+    }
+
+    // A private destination is looked at first, and the object is moved, not linked.
+    #[test]
+    fn private_rename_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, destination) = (root.path().join("source"), root.path().join("destination"));
+        std::fs::create_dir(&source).unwrap();
+        let inode = std::fs::metadata(&source).unwrap().ino();
+        super::rename_if_absent(CWD, &source, CWD, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::metadata(&destination).unwrap().ino(), inode);
+    }
+
+    // An empty directory or a file at the name must refuse, though a plain rename
+    // would replace either.
+    #[test]
+    fn private_rename_refuses_taken() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = root.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"theirs").unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let other = root.path().join("other");
+        std::fs::write(&other, b"mine").unwrap();
+        for (from, taken) in [(&source, &empty), (&other, &file)] {
+            let error = super::rename_if_absent(CWD, from, CWD, taken).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{taken:?}");
+            assert!(from.exists());
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+    }
+
+    // Moving a directory into itself is EINVAL everywhere. That only reads as the
+    // flag being refused where the flag is known not to work.
+    #[test]
+    fn einval_needs_uncertified() {
+        use rustix::io::Errno;
+        assert!(super::flag_refused(Errno::INVAL, true));
+        assert!(super::flag_refused(Errno::NOSYS, true));
+        assert!(!super::flag_refused(Errno::INVAL, false));
+        assert!(!super::flag_refused(Errno::EXIST, true));
+    }
 
     #[test]
     fn verified_rename_rejects_a_replaced_source_without_moving_it() {

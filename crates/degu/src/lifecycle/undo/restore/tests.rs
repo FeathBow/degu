@@ -53,6 +53,9 @@ fn trash_record(path: PathBuf, entry: PathBuf) -> OpRecord {
         reclamation_id: Some("run".to_string()),
         expected_identity,
         destination_parent,
+        moved_by_path: false,
+        object_handle: None,
+        parent_handle: None,
         outcome: OpOutcome::Ok,
     }
 }
@@ -96,6 +99,7 @@ fn sealed_blocker_runs_after_identity_capture_and_before_log_or_rename() {
             assert_eq!(path, entry);
             Some("sealed WAL retains authority".to_string())
         },
+        false,
     )
     .unwrap();
 

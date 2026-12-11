@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use super::EntryIdentity;
 use super::claims::prepare_claims_dir;
 use super::journal::OperationLog;
+use super::storage::AccountRoute;
 use super::storage::{
     ensure_managed_trash_root, is_state_trash_root, register_trash_root, resolve_trash_dir,
 };
@@ -31,6 +32,27 @@ pub(crate) fn execute_clean(
     sealed_staging: Option<&mut degu_core::staging::ReadyStagingEngine>,
 ) -> anyhow::Result<Vec<CleanExecution>> {
     let reclamation_id = reclamation_id();
+    // A session with no sealed store stages everything by path. One with a store
+    // stages by path only what cannot be sealed, as a group of its own: an undo
+    // answers to one authority at a time, and a group that mixes the two is refused
+    // whole, because it could be a WAL entry the log has lost track of.
+    let by_path = CleanRun {
+        ctx,
+        log: OperationLog::new(ctx),
+        reclamation_id: if sealed_staging.is_some() {
+            format!("{reclamation_id}-path")
+        } else {
+            reclamation_id.clone()
+        },
+        session_by_path: sealed_staging.is_none() && !super::integration_test_legacy_clean(),
+        session_anchorless: sealed_staging.is_none()
+            && matches!(super::storage::account_route(ctx), AccountRoute::Anchorless),
+        purge,
+        recheck,
+    };
+    if by_path.session_anchorless {
+        require_readable_log(&by_path.log)?;
+    }
     if let Some(engine) = sealed_staging {
         let mut run = production::ProductionRun {
             ctx,
@@ -41,7 +63,7 @@ pub(crate) fn execute_clean(
             purge,
         };
         if plan.requires_atomic_batch_preflight()
-            && let Some(rejected) = production::batch_preflight(ctx, plan)
+            && let Some(rejected) = production::batch_preflight(ctx, plan, false)
         {
             return Ok(rejected);
         }
@@ -60,6 +82,10 @@ pub(crate) fn execute_clean(
                 ));
                 continue;
             }
+            if source_cannot_seal(finding.path()) {
+                executed.push(execute_finding(&by_path, finding, identity));
+                continue;
+            }
             let outcome = production::execute(&mut run, finding, identity);
             blocked = outcome.recovery_blocked;
             executed.push(outcome.execution);
@@ -67,23 +93,64 @@ pub(crate) fn execute_clean(
         return Ok(executed);
     }
 
-    let run = CleanRun {
-        ctx,
-        log: OperationLog::new(ctx),
-        reclamation_id,
-        purge,
-        recheck,
-    };
+    if by_path.session_by_path
+        && plan.requires_atomic_batch_preflight()
+        && let Some(rejected) = production::batch_preflight(ctx, plan, true)
+    {
+        return Ok(rejected);
+    }
     Ok(plan
         .items_with_identities()
-        .map(|(finding, identity)| execute_finding(&run, finding, identity))
+        .map(|(finding, identity)| execute_finding(&by_path, finding, identity))
         .collect())
+}
+
+/// On this route every undo and every later mutation needs the whole log, so a line
+/// that cannot be read would turn the first entry staged after it into one nothing can
+/// restore. Better to stop while everything is still where it was. Getting this far
+/// means the trash this account knows is empty, so nothing depends on the old lines.
+fn require_readable_log(log: &OperationLog) -> anyhow::Result<()> {
+    log.read_strict().map(|_| ()).map_err(|error| {
+        anyhow::anyhow!(
+            "{error:#}; nothing was moved, because a clean here could not be undone past that line. The trash this account knows is empty, so nothing depends on the old lines: move {} aside and clean again",
+            log.path().display()
+        )
+    })
+}
+
+/// Whether `path`'s parent is positively on a filesystem sealed staging refuses.
+/// An account can have a store on its ext4 home and caches on Lustre scratch, and
+/// a source there moves by path while the rest of the plan seals. Anything short
+/// of that definite answer stays with sealed staging, which decides for itself.
+pub(super) fn source_cannot_seal(path: &Path) -> bool {
+    use degu_core::backend::CertificationError;
+    use rustix::fs::{Mode, OFlags};
+    #[cfg(debug_assertions)]
+    if let Some(prefix) = std::env::var_os("DEGU_INTEGRATION_TEST_CANNOT_SEAL") {
+        return path.starts_with(prefix);
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent) = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    matches!(
+        degu_core::backend::certify_held_fd_backend(&parent),
+        Err(CertificationError::UnsupportedFilesystem | CertificationError::UnsupportedPlatform)
+    )
 }
 
 struct CleanRun<'a> {
     ctx: &'a DetectCtx,
     log: OperationLog,
     reclamation_id: String,
+    session_by_path: bool,
+    session_anchorless: bool,
     purge: bool,
     recheck: &'a dyn Fn(&Finding) -> Result<(), String>,
 }
@@ -95,7 +162,7 @@ fn execute_finding(
 ) -> CleanExecution {
     let span = tracing::info_span!(target: "degu", "clean", path = %finding.path().display());
     let _guard = span.enter();
-    let trash_root = match prepare_trash_root(run.ctx, finding.path()) {
+    let trash_root = match prepare_trash_root(run.ctx, finding.path(), run.session_anchorless) {
         Ok(root) => root,
         Err(reason) => return record_failure(run, finding, reason),
     };
@@ -110,6 +177,7 @@ fn execute_finding(
         finding,
         identity,
         entry,
+        moved_by_path: run.session_by_path || source_cannot_seal(finding.path()),
         reclamation_id: &run.reclamation_id,
     };
     let staged = stage_finding_with_log(request, &mut append, run.recheck);
@@ -122,14 +190,20 @@ fn execute_finding(
     item
 }
 
-fn prepare_trash_root(ctx: &DetectCtx, path: &Path) -> Result<PathBuf, String> {
+fn prepare_trash_root(ctx: &DetectCtx, path: &Path, anchorless: bool) -> Result<PathBuf, String> {
     let trash_root = resolve_trash_dir(ctx, path)?;
     let cross_device = !is_state_trash_root(ctx, &trash_root);
     let expected_name = if cross_device { ".degu-trash" } else { "trash" };
     let trash_root =
         ensure_managed_trash_root(&trash_root, expected_name).map_err(|error| error.to_string())?;
+    if cross_device {
+        super::storage::hold_trash_root_lock(&trash_root).map_err(|error| format!("{error:#}"))?;
+    }
     prepare_claims_dir(&trash_root).map_err(|error| error.to_string())?;
     if cross_device {
+        if anchorless && let Some(refusal) = super::storage::unproven_new_root(ctx, &trash_root) {
+            return Err(refusal);
+        }
         register_trash_root(&ctx.xdg_state(), &trash_root).map_err(|err| {
             format!(
                 "failed to register trash root {}: {err}",

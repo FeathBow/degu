@@ -1851,3 +1851,122 @@ fn view_follows_claim() {
     assert_eq!(device_view_of(&locators[1..]), DeviceView::Kernel);
     assert_eq!(device_view_of(&[]), DeviceView::Volume);
 }
+
+/// Records as an earlier release wrote them, read after the device got
+/// another number. `inode_offset` makes them name another directory instead.
+#[cfg(target_os = "macos")]
+fn renumbered_identity(directory: &Path, inode_offset: u64) -> StrongObjectIdentity {
+    let kernel = kernel_identity_fd(&directory_fd(directory)).unwrap();
+    StrongObjectIdentity::new_with_mount(
+        kernel.device() + 1,
+        kernel.inode() + inode_offset,
+        kernel.incarnation(),
+        kernel.device() + 1,
+    )
+}
+
+/// An account whose device was renumbered is refused until it adopts the
+/// number its records hold, and opens after. The adoption is one record in
+/// the anchor; a second adoption finds nothing to do, and the account's view
+/// then gives the anchor's volume its recorded number.
+#[cfg(target_os = "macos")]
+#[test]
+fn adopted_account_opens() {
+    use super::selection::{adopt_device_numbers_in, device_view_of};
+    use crate::device::DeviceView;
+    let fixture = SelectorFixture::new(true, true);
+    let locators = [fixture.system.clone(), fixture.self_managed.clone()];
+    activate_fixture(&fixture).unwrap();
+    assert_eq!(
+        adopt_device_numbers_in(&locators).unwrap(),
+        DeviceAdoption::NothingToAdopt
+    );
+    rewrite_record_identities(&fixture, |directory| renumbered_identity(directory, 0));
+    assert!(matches!(
+        activate_fixture(&fixture),
+        Err(StoreActivationError::AuthorityRenumbered { .. })
+    ));
+    assert_eq!(device_view_of(&locators), DeviceView::Kernel);
+
+    let kernel = kernel_identity_fd(&directory_fd(&fixture.system.path)).unwrap();
+    let volume = volume_identity_fd(&directory_fd(&fixture.system.path)).unwrap();
+    assert_eq!(
+        adopt_device_numbers_in(&locators).unwrap(),
+        DeviceAdoption::Adopted {
+            path: fixture.system.path.clone(),
+            recorded: kernel.device() + 1,
+            current: kernel.device(),
+        }
+    );
+    assert!(fixture.system.path.join(DEVICE_RECORD_NAME).is_file());
+    assert!(!fixture.self_managed.path.join(DEVICE_RECORD_NAME).exists());
+    activate_fixture(&fixture).unwrap();
+    let adopted = AdoptedDevices::new(&[(volume.device(), kernel.device() + 1)]).unwrap();
+    assert_eq!(device_view_of(&locators), DeviceView::Adopted(adopted));
+    assert_eq!(
+        adopt_device_numbers_in(&locators).unwrap(),
+        DeviceAdoption::NothingToAdopt
+    );
+    activate_fixture(&fixture).unwrap();
+}
+
+/// Adoption accepts a changed number and nothing else. An anchor that is
+/// another directory has nothing to adopt and stays an invalid claim; a store
+/// that is another directory stops the adoption before it writes anything;
+/// and an adoption made under another claim counts for nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn adoption_checks_directories() {
+    use super::selection::{adopt_device_numbers_in, device_view_of};
+    use crate::device::DeviceView;
+    let renumbered = |fixture: &SelectorFixture, anchor_offset, store_offset| {
+        rewrite_record_identities(fixture, |directory| {
+            let offset = if directory == fixture.store {
+                store_offset
+            } else {
+                anchor_offset
+            };
+            renumbered_identity(directory, offset)
+        });
+    };
+
+    let fixture = SelectorFixture::new(true, true);
+    let locators = [fixture.system.clone(), fixture.self_managed.clone()];
+    activate_fixture(&fixture).unwrap();
+    renumbered(&fixture, 1, 0);
+    assert_eq!(
+        adopt_device_numbers_in(&locators).unwrap(),
+        DeviceAdoption::NothingToAdopt
+    );
+    assert!(matches!(
+        activate_fixture(&fixture),
+        Err(StoreActivationError::AuthorityClaimInvalid { .. })
+    ));
+
+    renumbered(&fixture, 0, 1);
+    assert!(matches!(
+        adopt_device_numbers_in(&locators),
+        Err(StoreActivationError::AuthorityClaimInvalid { .. })
+    ));
+    assert!(!fixture.system.path.join(DEVICE_RECORD_NAME).exists());
+
+    renumbered(&fixture, 0, 0);
+    let kernel = kernel_identity_fd(&directory_fd(&fixture.system.path)).unwrap();
+    let volume = volume_identity_fd(&directory_fd(&fixture.system.path)).unwrap();
+    let foreign = encode_devices(&DeviceRecord {
+        selection_id: [9; ACTIVATION_ID_LEN],
+        adopted: AdoptedDevices::new(&[(volume.device(), kernel.device() + 1)]).unwrap(),
+    });
+    let record = fixture.system.path.join(DEVICE_RECORD_NAME);
+    std::fs::write(&record, &foreign).unwrap();
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        decode_devices(&foreign).unwrap().selection_id,
+        [9; ACTIVATION_ID_LEN]
+    );
+    assert_eq!(device_view_of(&locators), DeviceView::Kernel);
+    assert!(matches!(
+        activate_fixture(&fixture),
+        Err(StoreActivationError::AuthorityRenumbered { .. })
+    ));
+}

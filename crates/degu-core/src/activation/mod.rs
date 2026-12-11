@@ -21,7 +21,7 @@
 
 use crate::backend::roles::{ActivationAnchorBackend, WalStoreBackend};
 use crate::backend::{CertificationError, CertifiedLocalBackend, require_held_fd_acl_absent};
-use crate::device::VOLUME_NUMBER_BIT;
+use crate::device::{AdoptedDevices, MAX_ADOPTED_DEVICES, VOLUME_NUMBER_BIT};
 use crate::seal::store::{
     SealWalStore, StoreError, open_authenticated_parent,
     probe_store_parent_backend_for_activation_support, validate_directory,
@@ -48,6 +48,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const PREPARING_RECORD_NAME: &str = "sealed-staging.prepare";
 pub const ACTIVE_RECORD_NAME: &str = "sealed-staging.active";
 const AUTHORITY_RECORD_NAME: &str = "sealed-staging.authority";
+/// The kernel numbers this account's records hold for volumes the kernel has
+/// since renumbered. Written once, by an explicit adoption.
+const DEVICE_RECORD_NAME: &str = "sealed-staging.devices";
 pub const STORE_BINDING_NAME: &str = "store.activation";
 
 const RECORD_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
@@ -61,6 +64,7 @@ const OPEN_RECORD: OFlags = OFlags::RDONLY
 const MAGIC_PREPARE: &[u8; 8] = b"DGUAPRP1";
 const MAGIC_ACTIVE: &[u8; 8] = b"DGUACTV1";
 const MAGIC_AUTHORITY: &[u8; 8] = b"DGUAUTH1";
+const MAGIC_DEVICES: &[u8; 8] = b"DGUADEV1";
 const ACTIVATION_ID_LEN: usize = 32;
 const MAX_RECORD_BYTES: usize = 128 * 1024;
 const MAX_LOCATOR_BYTES: usize = 64 * 1024;
@@ -79,11 +83,12 @@ use selection::{
 };
 pub use selection::{
     ActivationAuthorityMode, AuthorityClaimPublicationState, CurrentEuidAuthorityReadiness,
-    CurrentEuidInspection, SelfAuthorityInitializationError, SelfAuthorityInitializationOutcome,
-    SelfAuthorityInitializationPostProvisionError, SessionRoute, WalRoomInspectionError,
-    activate_current_euid_store, check_current_euid_mutation_readiness, current_euid_device_view,
-    current_euid_route, current_euid_system_authority, current_euid_wal_room,
-    initialize_current_euid_self_authority, inspect_euid_authority,
+    CurrentEuidInspection, DeviceAdoption, SelfAuthorityInitializationError,
+    SelfAuthorityInitializationOutcome, SelfAuthorityInitializationPostProvisionError,
+    SessionRoute, WalRoomInspectionError, activate_current_euid_store,
+    adopt_current_euid_device_numbers, check_current_euid_mutation_readiness,
+    current_euid_device_view, current_euid_route, current_euid_system_authority,
+    current_euid_wal_room, initialize_current_euid_self_authority, inspect_euid_authority,
 };
 #[cfg(test)]
 use selection::{
@@ -335,28 +340,95 @@ struct AuthorityRoot {
     identity: StrongObjectIdentity,
     /// What a new record says, and stays true at the next mount.
     persistent: StrongObjectIdentity,
+    /// The old numbers this account adopted, if its claim says they are its.
+    adopted: AdoptedDevices,
     backend: ActivationAnchorBackend,
     /// Held through every mutation session; `None` only for a read-only look.
     _lock: Option<ExclusiveFileLock>,
 }
 
 impl AuthorityRoot {
-    /// A record names this anchor by either identity: the persistent one, or
-    /// the kernel's, which is what a record written before the persistent one
-    /// existed holds.
+    /// A record names this anchor by the persistent identity, by the kernel's,
+    /// which is what a record written before the persistent one existed
+    /// holds, or by the number this account adopted for the anchor's volume.
     fn is_named_by(&self, recorded: StrongObjectIdentity) -> bool {
-        recorded == self.persistent || recorded == self.identity
+        recorded == self.persistent
+            || recorded == self.identity
+            || adopted_identity(self.adopted, self.persistent, self.identity) == Some(recorded)
     }
 
     /// A record written with the kernel's device number names this directory
-    /// by inode and creation time, and the device number is no longer the one
-    /// it recorded.
+    /// by inode and creation time, and the device number is neither the one
+    /// the kernel gives now nor one this account adopted.
     fn was_renumbered_since(&self, recorded: StrongObjectIdentity) -> bool {
         recorded.device() & VOLUME_NUMBER_BIT == 0
             && recorded.inode() == self.identity.inode()
             && recorded.incarnation() == self.identity.incarnation()
-            && recorded.device() != self.identity.device()
+            && !self.is_named_by(recorded)
     }
+}
+
+/// The identity of a directory under the number adopted for its volume, given
+/// its volume identity and its kernel identity.
+fn adopted_identity(
+    adopted: AdoptedDevices,
+    volume: StrongObjectIdentity,
+    kernel: StrongObjectIdentity,
+) -> Option<StrongObjectIdentity> {
+    let (_, recorded) = adopted
+        .pairs()
+        .find(|(listed, _)| *listed == volume.device())?;
+    Some(StrongObjectIdentity::new_with_mount(
+        recorded,
+        kernel.inode(),
+        kernel.incarnation(),
+        recorded,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeviceRecord {
+    /// The claim this adoption belongs to. Under any other claim it is void.
+    selection_id: [u8; ACTIVATION_ID_LEN],
+    adopted: AdoptedDevices,
+}
+
+/// The numbers the anchor in `directory` adopted, or none where it adopted
+/// none or its claim is not the one the adoption was made under.
+fn read_adopted_devices(
+    directory: &OwnedFd,
+    path: &Path,
+) -> Result<AdoptedDevices, StoreActivationError> {
+    let record = match read_exact_record(directory, path, DEVICE_RECORD_NAME) {
+        Ok(bytes) => {
+            decode_devices(&bytes).ok_or_else(|| StoreActivationError::AuthorityClaimInvalid {
+                path: path.to_path_buf(),
+            })?
+        }
+        Err(RecordReadError::Io(_, source)) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(AdoptedDevices::default());
+        }
+        Err(RecordReadError::Corrupt) => {
+            return Err(StoreActivationError::AuthorityClaimInvalid {
+                path: path.to_path_buf(),
+            });
+        }
+        Err(RecordReadError::Io(path, source)) => {
+            return Err(StoreActivationError::Io { path, source });
+        }
+        Err(error @ RecordReadError::Inspection(_, _)) => {
+            return Err(store_error_from_record_read(error));
+        }
+    };
+    let claimed = read_exact_record(directory, path, AUTHORITY_RECORD_NAME)
+        .ok()
+        .and_then(|bytes| decode_authority(&bytes))
+        .is_some_and(|claim| claim.selection_id == record.selection_id);
+    Ok(if claimed {
+        record.adopted
+    } else {
+        AdoptedDevices::default()
+    })
 }
 
 /// How an activation anchor is opened.
@@ -766,15 +838,19 @@ fn open_recorded_store(
 }
 
 fn classify_store_binding(
+    authority: &AuthorityRoot,
     store: &SealWalStore,
     prepare: &PrepareRecord,
 ) -> Result<bool, StoreActivationError> {
-    let named = [volume_identity_fd, kernel_identity_fd]
-        .into_iter()
-        .map(|identity| identity(store.directory_fd()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| StoreActivationError::Identity)?
-        .contains(&prepare.store_identity);
+    let [volume, kernel] = [volume_identity_fd, kernel_identity_fd]
+        .map(|identity| identity(store.directory_fd()).map_err(|_| StoreActivationError::Identity));
+    let (volume, kernel) = (volume?, kernel?);
+    let named = [
+        Some(volume),
+        Some(kernel),
+        adopted_identity(authority.adopted, volume, kernel),
+    ]
+    .contains(&Some(prepare.store_identity));
     if store.certified_backend() != prepare.store_backend || !named {
         return Ok(false);
     }
@@ -831,7 +907,7 @@ fn classify_preparing(
         RecordedStore::Lost => return Ok(StoreActivationState::Lost),
         RecordedStore::Corrupt => return Ok(StoreActivationState::CorruptOrReplaced),
     };
-    if !classify_store_binding(&store, prepare)?
+    if !classify_store_binding(authority, &store, prepare)?
         || !preparing_store_binding_is_resumable(&store, prepare)?
     {
         return Ok(StoreActivationState::CorruptOrReplaced);
@@ -854,7 +930,7 @@ fn validate_activated(
         RecordedStore::Lost => return Ok(StoreActivationState::Lost),
         RecordedStore::Corrupt => return Ok(StoreActivationState::CorruptOrReplaced),
     };
-    if !classify_store_binding(&store, &active.prepare)? {
+    if !classify_store_binding(authority, &store, &active.prepare)? {
         return Ok(StoreActivationState::CorruptOrReplaced);
     }
     let expected = encode_active(&active)?;
@@ -1130,6 +1206,7 @@ fn open_activation_anchor_with(
         sync_fd(&parent, "activation anchor parent after validation")?;
     }
 
+    let adopted = read_adopted_devices(&directory, authority_path)?;
     Ok(AuthorityRoot {
         kind: locator.kind,
         access,
@@ -1140,6 +1217,7 @@ fn open_activation_anchor_with(
         path: authority_path.to_path_buf(),
         identity,
         persistent,
+        adopted,
         backend,
         _lock: lock,
     })
@@ -1556,6 +1634,40 @@ fn decode_authority(bytes: &[u8]) -> Option<AuthorityRecord> {
         selected_locator,
         selected_identity,
         selected_backend,
+    })
+}
+
+fn encode_devices(record: &DeviceRecord) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC_DEVICES);
+    out.extend_from_slice(&record.selection_id);
+    out.push(record.adopted.pairs().count() as u8);
+    for (volume, recorded) in record.adopted.pairs() {
+        out.extend_from_slice(&volume.to_be_bytes());
+        out.extend_from_slice(&recorded.to_be_bytes());
+    }
+    out
+}
+
+fn decode_devices(bytes: &[u8]) -> Option<DeviceRecord> {
+    let mut input = bytes;
+    take_magic(&mut input, MAGIC_DEVICES)?;
+    let selection_id = take_array::<ACTIVATION_ID_LEN>(&mut input)?;
+    let count = usize::from(*take(&mut input, 1)?.first()?);
+    if count == 0 || count > MAX_ADOPTED_DEVICES {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(count);
+    for _ in 0..count {
+        pairs.push((
+            u64::from_be_bytes(take_array::<8>(&mut input)?),
+            u64::from_be_bytes(take_array::<8>(&mut input)?),
+        ));
+    }
+    let adopted = AdoptedDevices::new(&pairs)?;
+    (input.is_empty() && adopted.pairs().count() == count).then_some(DeviceRecord {
+        selection_id,
+        adopted,
     })
 }
 

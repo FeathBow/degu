@@ -4545,6 +4545,59 @@ fn views_do_not_mix() {
     assert!(fixture.source_root.join("child/data").is_file());
 }
 
+/// An entry staged when the kernel called the device by another number, which
+/// is what the records of an earlier release look like after a restart that
+/// renumbered it. Read with the number the kernel gives now, the entry does
+/// not answer. Read with the old number adopted for the volume, it is undone.
+#[cfg(target_os = "macos")]
+#[test]
+fn adopted_number_undoes() {
+    use crate::device::{AdoptedDevices, DeviceView, enter, volume_number};
+    use std::os::unix::fs::MetadataExt;
+    let now = std::fs::metadata(std::env::temp_dir()).unwrap().dev();
+    let before = AdoptedDevices::new(&[(volume_number(now).unwrap(), now + 1)]).unwrap();
+
+    let earlier = enter(DeviceView::Adopted(before));
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    assert_eq!(std::fs::metadata(&fixture.base).unwrap().dev(), now);
+    set_mode(&fixture.source_parent, 0o700);
+    let request = fixture
+        .forward_request("root", "staged")
+        .with_production_association(ProductionAssociation::new("group".into()).unwrap())
+        .with_recovery_anchor(fixture.base.clone());
+    let mut ready = fixture.ready_engine();
+    let transaction = TransactionId([0x76; 16]);
+    ready
+        .stage_to_verified_commit(transaction, request)
+        .unwrap();
+    drop(earlier);
+
+    let undo = |ready: &mut crate::staging::ReadyStagingEngine| {
+        ready
+            .verified_undo_token(transaction, "group")
+            .ok_or_else(|| "no token".to_owned())
+            .and_then(|token| {
+                ready
+                    .undo_verified(token, verified_undo_request(&fixture))
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            })
+    };
+    {
+        let _renumbered = enter(DeviceView::Kernel);
+        assert!(
+            undo(&mut ready).is_err(),
+            "the entry answered to a number it never held"
+        );
+        assert!(!fixture.source_root.exists());
+    }
+    let _adopted = enter(DeviceView::Adopted(before));
+    undo(&mut ready).unwrap();
+    assert!(fixture.source_root.join("child/data").is_file());
+}
+
 /// Given exactly the room admission asks for, a staging transaction commits
 /// and its entry is then undone, every frame of it inside the limit. One byte
 /// less and it never seals a directory: it is refused and rolled back at once.

@@ -44,11 +44,20 @@ const INIT_EXAMPLES: &str = "Example:
       Provision and declare this non-root account's fixed authority
   degu init --json | jq .
       Emit the provisioning outcome as JSON
+  degu init --adopt-device-number
+      After 'degu doctor' reports a renumbered device, keep the records
 
 This command accepts no UID or path. It refuses when the sealed-staging store
 this environment names already carries an activation record, which means an
 earlier authority was lost rather than never made. It does not activate a
-store, repair an unsafe namespace, migrate authority, or clear recovery state.";
+store, repair an unsafe namespace, migrate authority, or clear recovery state.
+
+--adopt-device-number does one other thing and no setup. macOS numbers a
+device when it mounts it, and an account set up by an earlier release has
+that number in its records. When the number changes, and the anchor and the
+store are still the recorded directories by inode and creation time, this
+writes one record saying which number the account's records hold. Nothing
+else is rewritten.";
 
 const DOCTOR_EXAMPLES: &str = "Examples:
   degu doctor
@@ -180,6 +189,10 @@ pub(crate) enum Command {
     /// Provision or validate this account's fixed self-managed activation anchor
     #[command(after_help = INIT_EXAMPLES)]
     Init {
+        /// Keep using this account's records after macOS gave its device
+        /// another number, instead of setting anything up
+        #[arg(long)]
+        adopt_device_number: bool,
         #[command(flatten)]
         output: JsonArgs,
     },

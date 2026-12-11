@@ -558,7 +558,7 @@ fn classify_error(error: &StoreActivationError) -> FailureClassification {
             let mut failure = FailureClassification::new(
                 ReadinessStatus::RecoveryRequired,
                 "the selected authority is the directory its claim records, by inode and creation time, but the filesystem's device number has changed since the claim was written",
-                "stop mutation and keep the records and the store, which are intact; this build cannot adopt a changed device number yet, so never reinitialize to get past it",
+                "keep the records and the store, which are intact, and never reinitialize to get past this; on macOS, 'degu init --adopt-device-number' keeps the account on the number its records hold",
             );
             failure.path = Some(path.clone());
             failure
@@ -1264,6 +1264,7 @@ mod tests {
         let output = render_human(&report);
         assert!(output.contains("device number has changed"));
         assert!(output.contains("never reinitialize"));
+        assert!(output.contains("degu init --adopt-device-number"));
         assert!(!output.contains("conflicts with the selected anchor"));
     }
 

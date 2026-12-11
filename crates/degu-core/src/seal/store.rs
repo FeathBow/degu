@@ -315,6 +315,8 @@ impl SealWalStore {
         validate_wal(&wal, self.backend, self.device, &wal_path)?;
         validate_entry_binding(&self.directory, &wal, &wal_path)?;
         let stat = rustix::fs::fstat(&wal).map_err(|error| io_error(&wal_path, error.into()))?;
+        // Compared only with the lease's own look at the same file in this
+        // run, so the kernel's number is the one both sides hold.
         #[cfg(target_vendor = "apple")]
         let wal_device = u64::try_from(stat.st_dev).map_err(|_| StoreError::UnsafeWal {
             path: wal_path.clone(),
@@ -1287,13 +1289,10 @@ pub(super) fn validate_wal<Fd: AsFd>(
             reason: "WAL backend does not match the certified store backend",
         });
     }
-    #[cfg(target_vendor = "apple")]
-    let device = u64::try_from(stat.st_dev).map_err(|_| StoreError::UnsafeWal {
+    let device = crate::device::recorded_dev(stat.st_dev).ok_or_else(|| StoreError::UnsafeWal {
         path: path.to_path_buf(),
         reason: "WAL device identity is invalid",
     })?;
-    #[cfg(not(target_vendor = "apple"))]
-    let device = stat.st_dev;
     if device != expected_device {
         return Err(StoreError::UnsafeWal {
             path: path.to_path_buf(),

@@ -12,6 +12,7 @@ mod admission;
 pub mod authority;
 pub mod backend;
 pub mod config;
+pub mod device;
 pub mod disposition;
 pub mod ecosystem;
 pub mod finding;

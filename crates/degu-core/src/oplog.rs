@@ -302,7 +302,8 @@ impl ObjectIdentity {
         };
         Self {
             kind,
-            device: metadata.dev(),
+            // The log outlives the mount, so this is the number a record holds.
+            device: crate::device::recorded(metadata.dev()),
             inode: metadata.ino(),
             ctime_seconds: metadata.ctime(),
             ctime_nanoseconds: metadata.ctime_nsec(),

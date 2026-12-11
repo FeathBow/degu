@@ -1748,8 +1748,8 @@ fn activate_fixture(fixture: &SelectorFixture) -> Result<(), StoreActivationErro
 fn records_name_the_volume() {
     let fixture = SelectorFixture::new(true, true);
     activate_fixture(&fixture).unwrap();
-    let anchor = persistent_identity_fd(&directory_fd(&fixture.system.path)).unwrap();
-    let store = persistent_identity_fd(&directory_fd(&fixture.store)).unwrap();
+    let anchor = volume_identity_fd(&directory_fd(&fixture.system.path)).unwrap();
+    let store = volume_identity_fd(&directory_fd(&fixture.store)).unwrap();
     for witness in [&fixture.system.path, &fixture.self_managed.path] {
         let claim =
             decode_authority(&std::fs::read(witness.join(AUTHORITY_RECORD_NAME)).unwrap()).unwrap();
@@ -1762,7 +1762,7 @@ fn records_name_the_volume() {
     assert_eq!(prepare.store_identity, store);
     #[cfg(target_os = "macos")]
     {
-        let kernel = strong_identity_fd(&directory_fd(&fixture.system.path)).unwrap();
+        let kernel = kernel_identity_fd(&directory_fd(&fixture.system.path)).unwrap();
         assert_ne!(anchor.device() & VOLUME_NUMBER_BIT, 0);
         assert_eq!(kernel.device() & VOLUME_NUMBER_BIT, 0);
         assert_eq!(anchor.mount_id(), anchor.device());
@@ -1782,7 +1782,7 @@ fn kernel_numbered_records_open() {
     let fixture = SelectorFixture::new(true, true);
     activate_fixture(&fixture).unwrap();
     rewrite_record_identities(&fixture, |directory| {
-        strong_identity_fd(&directory_fd(directory)).unwrap()
+        kernel_identity_fd(&directory_fd(directory)).unwrap()
     });
     let claim = fixture.system.path.join(AUTHORITY_RECORD_NAME);
     let before = std::fs::read(&claim).unwrap();
@@ -1797,7 +1797,7 @@ fn kernel_numbered_records_open() {
 #[test]
 fn renumbered_device_is_named() {
     let renumbered = |directory: &Path, inode_offset: u64| {
-        let kernel = strong_identity_fd(&directory_fd(directory)).unwrap();
+        let kernel = kernel_identity_fd(&directory_fd(directory)).unwrap();
         let device = kernel.device() + 1;
         let mount = if kernel.mount_id() == kernel.device() {
             device
@@ -1813,7 +1813,7 @@ fn renumbered_device_is_named() {
     };
     let fixture = SelectorFixture::new(true, true);
     activate_fixture(&fixture).unwrap();
-    let current = strong_identity_fd(&directory_fd(&fixture.system.path))
+    let current = kernel_identity_fd(&directory_fd(&fixture.system.path))
         .unwrap()
         .device();
 
@@ -1829,4 +1829,25 @@ fn renumbered_device_is_named() {
         activate_fixture(&fixture),
         Err(StoreActivationError::AuthorityClaimInvalid { .. })
     ));
+}
+
+/// The view a command enters follows the anchor's records: volume numbers for
+/// an account with no records or with records that hold them, the kernel's
+/// for an account an earlier release claimed.
+#[cfg(target_os = "macos")]
+#[test]
+fn view_follows_claim() {
+    use super::selection::device_view_of;
+    use crate::device::DeviceView;
+    let fixture = SelectorFixture::new(true, true);
+    let locators = [fixture.system.clone(), fixture.self_managed.clone()];
+    assert_eq!(device_view_of(&locators), DeviceView::Volume);
+    activate_fixture(&fixture).unwrap();
+    assert_eq!(device_view_of(&locators), DeviceView::Volume);
+    rewrite_record_identities(&fixture, |directory| {
+        kernel_identity_fd(&directory_fd(directory)).unwrap()
+    });
+    assert_eq!(device_view_of(&locators), DeviceView::Kernel);
+    assert_eq!(device_view_of(&locators[1..]), DeviceView::Kernel);
+    assert_eq!(device_view_of(&[]), DeviceView::Volume);
 }

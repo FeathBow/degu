@@ -34,7 +34,8 @@ impl IdentityExpectation {
 pub(in crate::lifecycle) fn object_identity_from_stat(stat: &Stat) -> ObjectIdentity {
     ObjectIdentity {
         kind: kind_from_mode(stat.st_mode),
-        device: stat.st_dev as _,
+        // Compared with the log, which holds the number a record holds.
+        device: degu_core::device::recorded(stat.st_dev as _),
         inode: stat.st_ino as _,
         ctime_seconds: stat.st_ctime as _,
         ctime_nanoseconds: stat.st_ctime_nsec as _,

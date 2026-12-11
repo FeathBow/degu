@@ -5059,6 +5059,7 @@ fn inspection_from_macos_stat(
     let nanos = u32::try_from(stat.st_birthtime_nsec)
         .map_err(|_| HeldTreeError::StrongIncarnationUnavailable(path.to_path_buf()))?;
     let device = u64::try_from(stat.st_dev)
+        .map(crate::device::recorded)
         .map_err(|_| HeldTreeError::StrongIncarnationUnavailable(path.to_path_buf()))?;
     Ok(Inspection {
         identity: NodeIdentity {

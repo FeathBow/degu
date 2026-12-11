@@ -82,6 +82,10 @@ fn run(verbose: u8, command: Command, policy: ColorPolicy) -> Result<()> {
         Command::Admin { command } => commands::admin::run(command),
         command => {
             runtime::enforce_root_policy(ui.colors)?;
+            // Held until the command returns: every record it reads or writes
+            // names a device the way this account's records already do.
+            let _device_view =
+                degu_core::device::enter(degu_core::activation::current_euid_device_view());
             dispatch(command, ui)
         }
     }

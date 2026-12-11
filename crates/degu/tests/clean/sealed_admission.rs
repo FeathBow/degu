@@ -446,6 +446,77 @@ fn marked_directories_are_purged() {
     }
 }
 
+/// What a restart can change must not be on disk. macOS numbers a device when
+/// it mounts it, so after a clean on a new account nothing the account keeps
+/// holds that number: not the anchor's records, the seal log, a sidecar or the
+/// operation log. Each holds the volume's number, and the entry is undone by
+/// it.
+#[cfg(target_os = "macos")]
+#[test]
+fn kernel_number_unrecorded() {
+    fn files_under(directory: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+            if kind.is_dir() {
+                files_under(&path, found);
+            } else if kind.is_file() {
+                found.push(path);
+            }
+        }
+    }
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let kernel = std::fs::metadata(&fixture.cache).unwrap().dev();
+    let volume = degu_core::device::recorded(kernel);
+    assert_ne!(volume & degu_core::device::VOLUME_NUMBER_BIT, 0);
+
+    let clean = fixture.run(&["clean", "--yes", "--json"]);
+    assert_output_success(&clean);
+    assert!(!fixture.cache.exists());
+
+    let mut kept = Vec::new();
+    files_under(fixture.state.path(), &mut kept);
+    files_under(fixture.home.path(), &mut kept);
+    let (mut in_bytes, mut in_text) = (0, 0);
+    for path in kept {
+        let bytes = std::fs::read(&path).unwrap();
+        let holds = |number: u64| {
+            bytes
+                .windows(8)
+                .any(|window| window == number.to_be_bytes())
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !holds(kernel),
+            "{} holds the kernel's number",
+            path.display()
+        );
+        assert!(
+            !text.contains(&format!("\"device\":{kernel}")),
+            "{} holds the kernel's number as text",
+            path.display()
+        );
+        assert!(
+            !text.contains("fsid-v1:"),
+            "{} holds an fsid",
+            path.display()
+        );
+        in_bytes += usize::from(holds(volume));
+        in_text += usize::from(text.contains(&format!("\"device\":{volume}")));
+    }
+    assert!(
+        in_bytes >= 2,
+        "the records and the seal log name the volume"
+    );
+    assert!(in_text >= 1, "the operation log names the volume");
+
+    let undo = fixture.run(&["undo", "--json"]);
+    assert_output_success(&undo);
+    assert!(fixture.cache.join("wheel.whl").is_file());
+}
+
 /// The human preview has to promise what execution will do. A tree whose only extended
 /// attributes are on regular files is now deleted, so the preview that used to say it
 /// would not be must say it will.

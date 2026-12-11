@@ -87,10 +87,7 @@ pub(super) struct TrashRecord<'a> {
 }
 
 pub(super) fn trash_record(request: TrashRecord<'_>) -> OpRecord {
-    stamped_record(RecordFields {
-        command: "clean".to_string(),
-        action: OpAction::Trash,
-        path: request.path.to_path_buf(),
+    OpRecord {
         bytes_allocated: request.finding.bytes_allocated(),
         inodes: request.finding.inodes(),
         trash_entry: request.trash_entry,
@@ -100,8 +97,8 @@ pub(super) fn trash_record(request: TrashRecord<'_>) -> OpRecord {
         moved_by_path: request.moved_by_path,
         object_handle: request.object_handle,
         parent_handle: request.parent_handle,
-        outcome: request.outcome,
-    })
+        ..stamped("clean", OpAction::Trash, request.path, request.outcome)
+    }
 }
 
 /// A staged entry the WAL holds and the log has no record of.
@@ -116,21 +113,15 @@ pub(super) struct RepairRecord {
 }
 
 pub(super) fn repair_record(request: RepairRecord) -> OpRecord {
-    stamped_record(RecordFields {
-        command: "clean".to_string(),
-        action: OpAction::Trash,
-        path: request.path,
+    OpRecord {
         bytes_allocated: request.bytes_allocated,
         inodes: request.inodes,
         trash_entry: Some(request.trash_entry),
         reclamation_id: Some(request.reclamation_id),
         expected_identity: Some(request.expected_identity),
         destination_parent: request.destination_parent,
-        moved_by_path: false,
-        object_handle: None,
-        parent_handle: None,
-        outcome: OpOutcome::Ok,
-    })
+        ..stamped("clean", OpAction::Trash, &request.path, OpOutcome::Ok)
+    }
 }
 
 pub(super) struct PurgeRecord<'a> {
@@ -141,21 +132,15 @@ pub(super) struct PurgeRecord<'a> {
 }
 
 pub(super) fn purge_record(request: PurgeRecord<'_>) -> OpRecord {
-    stamped_record(RecordFields {
-        command: request.command.to_string(),
-        action: OpAction::Purge,
-        path: request.entry.to_path_buf(),
-        bytes_allocated: 0,
-        inodes: 0,
-        trash_entry: None,
+    OpRecord {
         reclamation_id: request.reclamation_id.map(str::to_string),
-        expected_identity: None,
-        destination_parent: None,
-        moved_by_path: false,
-        object_handle: None,
-        parent_handle: None,
-        outcome: request.outcome,
-    })
+        ..stamped(
+            request.command,
+            OpAction::Purge,
+            request.entry,
+            request.outcome,
+        )
+    }
 }
 
 pub(super) struct VerifiedPurgeRecord<'a> {
@@ -188,21 +173,11 @@ pub(super) struct VerifiedRestoreRecord<'a> {
 /// `Restored`. The existing JSONL schema deliberately carries no transaction
 /// identifier and cannot mint sealed-staging authority.
 pub(super) fn verified_restore_record(request: VerifiedRestoreRecord<'_>) -> OpRecord {
-    stamped_record(RecordFields {
-        command: "undo".to_string(),
-        action: OpAction::Restore,
-        path: request.path.to_path_buf(),
-        bytes_allocated: 0,
-        inodes: 0,
+    OpRecord {
         trash_entry: Some(request.trash_entry.to_path_buf()),
         reclamation_id: Some(request.reclamation_id.to_owned()),
-        expected_identity: None,
-        destination_parent: None,
-        moved_by_path: false,
-        object_handle: None,
-        parent_handle: None,
-        outcome: request.outcome,
-    })
+        ..stamped("undo", OpAction::Restore, request.path, request.outcome)
+    }
 }
 
 pub(super) struct RestoreRecord<'a> {
@@ -214,56 +189,41 @@ pub(super) struct RestoreRecord<'a> {
 }
 
 pub(super) fn restore_record(request: RestoreRecord<'_>) -> OpRecord {
-    stamped_record(RecordFields {
-        command: "undo".to_string(),
-        action: OpAction::Restore,
-        path: request.target.path.clone(),
-        bytes_allocated: request.target.bytes_allocated,
-        inodes: request.target.inodes,
+    let target = request.target;
+    OpRecord {
+        bytes_allocated: target.bytes_allocated,
+        inodes: target.inodes,
         trash_entry: Some(request.trash_entry.to_path_buf()),
         reclamation_id: request.reclamation_id,
         expected_identity: request.expected_identity,
-        destination_parent: None,
-        moved_by_path: request.target.moved_by_path,
-        object_handle: request.target.object_handle.clone(),
-        parent_handle: None,
-        outcome: request.outcome,
-    })
+        moved_by_path: target.moved_by_path,
+        object_handle: target.object_handle.clone(),
+        ..stamped("undo", OpAction::Restore, &target.path, request.outcome)
+    }
 }
 
-struct RecordFields {
-    command: String,
-    action: OpAction,
-    path: PathBuf,
-    bytes_allocated: u64,
-    inodes: u64,
-    trash_entry: Option<PathBuf>,
-    reclamation_id: Option<String>,
-    expected_identity: Option<ObjectIdentity>,
-    destination_parent: Option<ObjectIdentity>,
-    moved_by_path: bool,
-    object_handle: Option<ObjectHandle>,
-    parent_handle: Option<ObjectHandle>,
-    outcome: OpOutcome,
-}
-
-fn stamped_record(fields: RecordFields) -> OpRecord {
+/// A record of `action` on `path`, stamped now, that says nothing else.
+///
+/// Every field a record may leave out starts out left out, so a constructor names
+/// only what it knows, and a field added to the record is added here and in the
+/// constructors that have something to put in it.
+fn stamped(command: &str, action: OpAction, path: &Path, outcome: OpOutcome) -> OpRecord {
     OpRecord {
         ts: jiff::Timestamp::now().to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
-        command: fields.command,
-        action: fields.action,
-        path: fields.path,
-        bytes_allocated: fields.bytes_allocated,
-        inodes: fields.inodes,
-        trash_entry: fields.trash_entry,
-        reclamation_id: fields.reclamation_id,
-        expected_identity: fields.expected_identity,
-        destination_parent: fields.destination_parent,
-        moved_by_path: fields.moved_by_path,
-        object_handle: fields.object_handle,
-        parent_handle: fields.parent_handle,
-        outcome: fields.outcome,
+        command: command.to_string(),
+        action,
+        path: path.to_path_buf(),
+        bytes_allocated: 0,
+        inodes: 0,
+        trash_entry: None,
+        reclamation_id: None,
+        expected_identity: None,
+        destination_parent: None,
+        moved_by_path: false,
+        object_handle: None,
+        parent_handle: None,
+        outcome,
     }
 }
 

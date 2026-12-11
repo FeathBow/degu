@@ -162,6 +162,10 @@ pub(crate) struct TreeStructureScratchCursor {
     semantic_error: Option<TreeSidecarError>,
 }
 
+/// How building a scratch from a published manifest fails: in the scratch, in the
+/// manifest's own authentication, or in the caller's fold.
+pub(crate) type PublishedFoldError<E> = TreeManifestScratchBuildError<TreeManifestFoldError<E>>;
+
 #[derive(Debug)]
 pub(crate) enum TreeManifestScratchBuildError<E> {
     Sidecar(TreeSidecarError),
@@ -445,6 +449,36 @@ impl TreeSidecarStore {
             produce,
         )
         .map(|(scratch, output)| (TreeHardlinkScratch(scratch), output))
+    }
+
+    /// Folds a published manifest while spooling final regular-file observations
+    /// into a fixed-memory identity-sorted scratch, as
+    /// [`Self::build_sorted_hardlink_scratch_from_manifest`] does for a manifest that
+    /// is still scratch. The sentinel every hardlink scratch starts with is written
+    /// here, so no caller has one to forget.
+    pub(crate) fn build_sorted_hardlink_scratch_from_published<A, E, F>(
+        &self,
+        wal: &mut SealWal<RecoverySession>,
+        transaction: TransactionId,
+        commitment: TreeSidecarCommitment,
+        expected_manifest: DurableTreeManifest,
+        initial: A,
+        mut fold: F,
+    ) -> Result<(TreeHardlinkScratch, (A, AuthenticatedTreeManifest)), PublishedFoldError<E>>
+    where
+        F: FnMut(
+            &mut A,
+            ManifestV3Record<'_>,
+            &mut dyn FnMut(&[u8]) -> Result<(), TreeSidecarError>,
+        ) -> Result<(), E>,
+    {
+        self.build_sorted_hardlink_scratch_with_output(wal, transaction, |emit| {
+            emit(crate::backend::held::hardlink_scratch_sentinel_record())
+                .map_err(TreeManifestFoldError::Sidecar)?;
+            self.read_manifest_v3_fold(commitment, expected_manifest, initial, |state, record| {
+                fold(state, record, emit)
+            })
+        })
     }
 
     /// Folds an authenticated sorted manifest while spooling final regular-file

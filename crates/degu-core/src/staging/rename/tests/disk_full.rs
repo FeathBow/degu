@@ -1633,3 +1633,43 @@ fn wal_tail_reserved() {
     );
     assert_eq!(reserved("reopened"), staged);
 }
+
+/// A stage that cannot write its scratch leaves none behind, whichever run of
+/// whichever pass it was. The walk that fills the manifest scratch runs before the
+/// tree is sealed and again after, and each sweeps what it wrote before the error
+/// leaves.
+#[test]
+fn failed_stage_sweeps_scratch() {
+    let mut refused = Vec::new();
+    let runs = each_run(None, ScratchStep::Write, libc::ENOSPC, |fixture, run| {
+        let label = format!("stage write run {run}");
+        set_mode(&fixture.source_parent, 0o700);
+        let mut ready = fixture.ready_engine();
+        let association = ProductionAssociation::new("undo-group".into()).unwrap();
+        arm_fault(fault(ScratchStep::Write, run, libc::ENOSPC));
+        let result = ready.stage_to_verified_commit(
+            ROOT,
+            fixture
+                .forward_request("root", "staged")
+                .with_production_association(association)
+                .with_recovery_anchor(fixture.base.clone()),
+        );
+        if disarm_fault() {
+            result.expect(&label);
+            return false;
+        }
+        assert!(result.is_err(), "{label}");
+        refused.push((run, ready.state(ROOT), scratch_left(&fixture)));
+        true
+    });
+    if runs == u32::MAX {
+        return;
+    }
+    assert!(
+        runs >= 2,
+        "the walk runs before the seal and after: {refused:?}"
+    );
+    for (run, state, left) in &refused {
+        assert_eq!(*left, 0, "run {run} in {state:?}: {refused:?}");
+    }
+}

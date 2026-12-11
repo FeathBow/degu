@@ -1,4 +1,4 @@
-//! Authority-bearing boundary for one exact uv 0.12.3 ordinary prune.
+//! Authority-bearing boundary for one ordinary prune by an audited uv release.
 //!
 //! Preview keeps the probed executable, sealed cache namespace, and immutable
 //! request together. Production execution consumes that same bundle, requires
@@ -220,7 +220,7 @@ pub(crate) enum UvPruneOutputError {
     UnexpectedStdout,
     #[error("uv cache prune stderr is not UTF-8")]
     StderrNotUtf8,
-    #[error("uv cache prune output does not match the audited 0.12.3 shape")]
+    #[error("uv cache prune output does not match the shape the audited uv releases print")]
     InvalidShape,
     #[error("uv cache prune reported a non-canonical or overflowing removal count")]
     InvalidCount,

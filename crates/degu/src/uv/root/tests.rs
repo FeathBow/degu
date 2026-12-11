@@ -3,6 +3,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use super::*;
+use crate::uv::{FIRST_AUDITED_UV, LAST_AUDITED_UV};
 use std::ffi::OsString;
 use std::fs::Permissions;
 use std::os::unix::ffi::OsStringExt;
@@ -13,6 +14,9 @@ use std::os::unix::fs::PermissionsExt;
 // as shared-writable. Pin every fixture directory to 0o700 so the guard sees a
 // private tree regardless of umask; tests that need a shared-writable path set
 // it explicitly afterwards.
+/// The release the cache-root proof was first written against.
+const SAMPLE_UV: UvVersion = UvVersion::new(0, 12, 3);
+
 fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
     let dir = tempfile::Builder::new().tempdir()?;
     std::fs::set_permissions(dir.path(), Permissions::from_mode(0o700))?;
@@ -57,7 +61,7 @@ fn seal(path: impl Into<PathBuf>) -> Result<SealedUvCacheRoot, UvCacheRootSealEr
     if std::fs::symlink_metadata(path.join("sdists-v9")).is_err() {
         create_private_dir(path.join("sdists-v9")).unwrap();
     }
-    seal_uv_cache_root_for_version(selection(path), AUDITED_UV_PRUNE_VERSION)
+    seal_uv_cache_root_for_version(selection(path), SAMPLE_UV)
 }
 
 #[test]
@@ -90,19 +94,54 @@ fn selection_is_absolute_normalized_non_root_and_bounded() {
 }
 
 #[test]
-fn only_the_exact_audited_prune_layout_can_mint_root_authority() {
+fn unaudited_release_mints_nothing() {
     let temp = private_tempdir().unwrap();
-    let result = seal_uv_cache_root_for_version(selection(temp.path()), UvVersion::new(0, 12, 2));
-    assert!(matches!(
-        result,
-        Err(UvCacheRootSealError::UnsupportedVersion { .. })
-    ));
+    for unaudited in [
+        UvVersion::new(0, 11, 19),
+        UvVersion::new(0, 11, 20),
+        UvVersion::new(0, 12, 6),
+    ] {
+        assert!(matches!(
+            seal_uv_cache_root_for_version(selection(temp.path()), unaudited),
+            Err(UvCacheRootSealError::UnsupportedVersion(_))
+        ));
+    }
     let sealed = seal(temp.path()).unwrap();
-    assert!(sealed.require_version(AUDITED_UV_PRUNE_VERSION).is_ok());
+    assert!(sealed.require_version(SAMPLE_UV).is_ok());
     assert!(matches!(
         sealed.require_version(UvVersion::new(0, 12, 4)),
         Err(UvCacheRootSealError::ExecutableVersionMismatch)
     ));
+}
+
+/// uv removes every top-level directory its own release does not name, so the
+/// directory a later release calls `simple-v24` is one that 0.11.21 deletes and
+/// the proof must walk, and `simple-v21` is the same for 0.12.3. The bucket a
+/// release does name is not walked, which is why the same tree seals under the
+/// other release.
+#[test]
+fn stale_bucket_follows_the_release() {
+    for (stale_for, named_for, bucket) in [
+        (FIRST_AUDITED_UV, SAMPLE_UV, "simple-v24"),
+        (SAMPLE_UV, FIRST_AUDITED_UV, "simple-v21"),
+    ] {
+        let temp = private_tempdir().unwrap();
+        let root = temp.path().join("root");
+        let shared = root.join(bucket).join("shared");
+        create_private_dir_all(&shared).unwrap();
+        create_private_dir(root.join("sdists-v9")).unwrap();
+        write_private_file(
+            root.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        std::fs::set_permissions(&shared, Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            seal_uv_cache_root_for_version(selection(&root), stale_for),
+            Err(UvCacheRootSealError::UnsafePath { reason, .. })
+                if reason == "directory is group- or world-writable"
+        ));
+        assert!(seal_uv_cache_root_for_version(selection(&root), named_for).is_ok());
+    }
 }
 
 #[test]
@@ -201,13 +240,13 @@ fn root_requires_a_private_real_cachedir_tag() {
     create_private_dir(&root).unwrap();
     create_private_dir(root.join("sdists-v9")).unwrap();
     assert!(matches!(
-        seal_uv_cache_root_for_version(selection(&root), AUDITED_UV_PRUNE_VERSION),
+        seal_uv_cache_root_for_version(selection(&root), SAMPLE_UV),
         Err(UvCacheRootSealError::Inspect { .. })
     ));
 
     write_private_file(root.join("CACHEDIR.TAG"), b"not a cache tag\n");
     assert!(matches!(
-        seal_uv_cache_root_for_version(selection(&root), AUDITED_UV_PRUNE_VERSION),
+        seal_uv_cache_root_for_version(selection(&root), SAMPLE_UV),
         Err(UvCacheRootSealError::UnsafePath { reason, .. })
             if reason == "CACHEDIR.TAG does not carry the cache-directory signature"
     ));
@@ -216,7 +255,7 @@ fn root_requires_a_private_real_cachedir_tag() {
         root.join("CACHEDIR.TAG"),
         b"Signature: 8a477f597d28d172789f06886806bc55\n",
     );
-    assert!(seal_uv_cache_root_for_version(selection(&root), AUDITED_UV_PRUNE_VERSION).is_ok());
+    assert!(seal_uv_cache_root_for_version(selection(&root), SAMPLE_UV).is_ok());
 
     let no_scaffold = temp.path().join("no-scaffold");
     create_private_dir(&no_scaffold).unwrap();
@@ -225,7 +264,7 @@ fn root_requires_a_private_real_cachedir_tag() {
         b"Signature: 8a477f597d28d172789f06886806bc55\n",
     );
     assert!(matches!(
-        seal_uv_cache_root_for_version(selection(&no_scaffold), AUDITED_UV_PRUNE_VERSION),
+        seal_uv_cache_root_for_version(selection(&no_scaffold), SAMPLE_UV),
         Err(UvCacheRootSealError::MissingUvScaffold)
     ));
 }
@@ -246,7 +285,7 @@ fn cachedir_tag_content_and_attachment_are_revalidated() {
     std::fs::write(&outside, b"Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
     std::os::unix::fs::symlink(&outside, second.join("CACHEDIR.TAG")).unwrap();
     assert!(matches!(
-        seal_uv_cache_root_for_version(selection(&second), AUDITED_UV_PRUNE_VERSION),
+        seal_uv_cache_root_for_version(selection(&second), SAMPLE_UV),
         Err(UvCacheRootSealError::UnsafePath { reason, .. })
             if reason == "CACHEDIR.TAG is not a private, singly linked regular file"
     ));
@@ -285,7 +324,7 @@ fn root_requires_private_effective_user_mutation_authority() {
 
 #[test]
 fn every_current_bucket_refuses_symlinks_and_non_directories() {
-    for name in KNOWN_BUCKETS {
+    for &name in audited_layout(SAMPLE_UV).unwrap().buckets() {
         let temp = private_tempdir().unwrap();
         let root = temp.path().join("root");
         let outside = temp.path().join("outside");
@@ -538,10 +577,10 @@ fn macos_extended_acl_on_a_traversed_directory_fails_closed() {
 
 /// The finding's own text is where a reader of `scan --details` or the review's full
 /// record learns what to do about this cache, so it has to name the explicit command
-/// and the one uv version that command accepts. #173 found it still describing native
+/// and the uv releases that command accepts. #173 found it still describing native
 /// prune as something degu could not do yet, months after it could.
 ///
-/// The version is held to the audited constant rather than read for shape, because the
+/// The range is held to the audited constants rather than read for shape, because the
 /// text and the constant live in different crates and the adapter cannot see this one.
 #[test]
 fn the_cache_rationale_names_the_reclaim_command_and_the_version_it_accepts() {
@@ -551,8 +590,8 @@ fn the_cache_rationale_names_the_reclaim_command_and_the_version_it_accepts() {
         "the finding does not name the command that can reclaim it: {rationale}"
     );
     assert!(
-        rationale.contains(&AUDITED_UV_PRUNE_VERSION.to_string()),
-        "the finding names a uv version other than the audited {AUDITED_UV_PRUNE_VERSION}: {rationale}"
+        rationale.contains(&format!("uv {FIRST_AUDITED_UV} through {LAST_AUDITED_UV}")),
+        "the finding names other uv releases than the audited {FIRST_AUDITED_UV} through {LAST_AUDITED_UV}: {rationale}"
     );
     assert!(
         rationale.contains("degu undo cannot restore it"),

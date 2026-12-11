@@ -32,7 +32,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
-pub(crate) use version::{AUDITED_UV_PRUNE_VERSION, UvVersion};
+pub(crate) use version::UvVersion;
 use version::{MINIMUM_UV_VERSION, UvVersionParseError, parse_uv_version};
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);

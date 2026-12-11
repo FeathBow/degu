@@ -64,7 +64,7 @@ const RELOCATE_EXAMPLES: &str = "Examples:
 
 const RECLAIM_EXAMPLES: &str = "Examples:
   degu reclaim uv -x /usr/local/bin/uv -c /scratch/$USER/uv -n
-      Validate exact uv 0.12.3 and the selected cache namespace, then preview the fixed prune action
+      Validate an audited uv release and the selected cache namespace, then preview the fixed prune action
   degu reclaim uv -x /usr/local/bin/uv -c /scratch/$USER/uv
       Show the irreversible plan, then require typing 'prune' on a terminal
   degu reclaim uv -x /usr/local/bin/uv -c /scratch/$USER/uv -y --json
@@ -387,7 +387,7 @@ pub(crate) struct CleanArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum ReclaimCommand {
-    /// Validate, preview, or execute uv 0.12.3's fixed ordinary cache-prune action
+    /// Validate, preview, or execute the fixed ordinary cache prune of uv 0.11.21 through 0.12.5
     #[command(after_help = RECLAIM_EXAMPLES)]
     Uv(ReclaimUvArgs),
 }

@@ -11,7 +11,7 @@ fn official_release_build_information_preserves_the_version() {
     ] {
         assert_eq!(
             parse_uv_version(output.as_bytes()),
-            Ok(AUDITED_UV_PRUNE_VERSION),
+            Ok(UvVersion::new(0, 12, 3)),
             "{output:?}"
         );
     }

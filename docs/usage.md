@@ -179,7 +179,7 @@ Because there is no background timer, a confirmed clean also runs the [seven-day
 
 ## Tool-native reclaim (advanced)
 
-Normal `clean` reports uv caches as **Not managed** because uv owns their internal cleanup rules. For exactly uv 0.12.3, degu can validate and run the tool's fixed ordinary prune while keeping both authority inputs explicit:
+Normal `clean` reports uv caches as **Not managed** because uv owns their internal cleanup rules. For uv 0.11.21 through 0.12.5, degu can validate and run the tool's fixed ordinary prune while keeping both authority inputs explicit:
 
 ```sh
 degu reclaim uv -x /absolute/path/to/uv -c /absolute/path/to/uv-cache -n
@@ -193,7 +193,7 @@ After reviewing the preview, rerun without `-n` and type `prune`:
 degu reclaim uv -x /absolute/path/to/uv -c /absolute/path/to/uv-cache
 ```
 
-This action revalidates the held executable and cache namespace immediately before spawning a fixed ordinary `uv cache prune`. It bypasses degu trash, has no exact item or byte preview, and cannot be undone. Degu deliberately does not search `PATH`, infer a cache root, accept another uv version, or provide a one-flag shortcut: shortening those authority inputs would make a different object eligible for deletion. Reviewed automation may use `-y`; mutating JSON requires `-y`.
+This action revalidates the held executable and cache namespace immediately before spawning a fixed ordinary `uv cache prune`. It bypasses degu trash, has no exact item or byte preview, and cannot be undone. Degu deliberately does not search `PATH`, infer a cache root, accept a uv release whose prune it has not read, or provide a one-flag shortcut: shortening those authority inputs would make a different object eligible for deletion. Reviewed automation may use `-y`; mutating JSON requires `-y`.
 
 ## Relocate future caches
 

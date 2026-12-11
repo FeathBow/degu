@@ -37,7 +37,7 @@ pub(crate) use identity::EntryIdentity;
 pub(crate) use purge::{ExpiryPlan, PurgeReport, SelectedTrashPlan, TrashPurgePlan};
 pub(crate) use stage::feasibility;
 pub(crate) use stage::{
-    CapturedCleanPlan, CleanExecution, CleanExecutionFailure, cleaned_resources,
+    CapturedCleanPlan, CleanExecution, CleanExecutionFailure, Sealing, cleaned_resources,
 };
 pub(crate) use storage::{AccountRoute, account_route, sealed_staging_store_path};
 pub(crate) use storage::{
@@ -219,7 +219,13 @@ struct SealedPurgeBatchOutcome {
 }
 
 impl MutationSession {
-    pub(crate) fn uses_sealed_staging_for_clean(&self) -> bool {
+    /// How much of `plan` a clean run now would seal. The clean decides again when
+    /// it runs, as it rechecks everything else it was shown before the prompt.
+    pub(crate) fn sealing_of(&self, plan: &CapturedCleanPlan) -> Sealing {
+        stage::sealing_of(plan, self.uses_sealed_staging_for_clean())
+    }
+
+    fn uses_sealed_staging_for_clean(&self) -> bool {
         self.forward_clean
             && self.sealed_staging.is_some()
             && !(cfg!(debug_assertions) && integration_test_legacy_clean())

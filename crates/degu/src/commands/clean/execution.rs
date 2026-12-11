@@ -171,11 +171,7 @@ fn run_human(prepared: PreparedClean) -> Result<()> {
     let session = prepared.lock()?;
     let expiry_plan = session.plan_expired()?;
     output::print_plan(&prepared)?;
-    output::print_mutation_scope(
-        &prepared,
-        &expiry_plan,
-        session.uses_sealed_staging_for_clean(),
-    )?;
+    output::print_mutation_scope(&prepared, &expiry_plan, session.sealing_of(&prepared.plan))?;
     if prepared.plan.items().is_empty() && !expiry_plan.has_housekeeping_scope() {
         return Ok(());
     }

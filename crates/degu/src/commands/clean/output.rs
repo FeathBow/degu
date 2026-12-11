@@ -1,7 +1,7 @@
 use super::execution::ExpiryExecution;
 use super::preparation::PreparedClean;
 use crate::lifecycle::{
-    CleanExecution, ExpiryPlan, Lifecycle, TRASH_RETENTION_DAYS, cleaned_resources,
+    CleanExecution, ExpiryPlan, Lifecycle, Sealing, TRASH_RETENTION_DAYS, cleaned_resources,
 };
 use crate::output::{flush_stdout, stdoutln};
 use crate::presentation::semantic::Tone;
@@ -25,10 +25,10 @@ pub(super) use plan::print as print_plan;
 pub(super) fn print_mutation_scope(
     prepared: &PreparedClean,
     expiry: &ExpiryPlan,
-    sealed_staging: bool,
+    sealing: Sealing,
 ) -> Result<()> {
     if !prepared.plan.items().is_empty() {
-        print_mechanism(prepared, sealed_staging)?;
+        print_mechanism(prepared, sealing)?;
     }
     print_expiry_plan(expiry, prepared, false)?;
     flush_stdout()
@@ -63,11 +63,46 @@ fn staged_note(staged_under_seal: bool, manual_recovery: bool) -> Option<String>
     }
 }
 
-fn print_mechanism(prepared: &PreparedClean, sealed_staging: bool) -> Result<()> {
+/// What the plan's one sentence may say of the whole plan.
+///
+/// The seal's guarantees hold for what is sealed. A location moved by path is
+/// deleted by path and has no object-bound authority, so a plan with any of those
+/// claims them only for the rest.
+fn mechanism_text(purge: bool, sealing: Sealing) -> String {
+    if purge {
+        return match sealing {
+            Sealing::Everything => "Sealed, staged, and permanently deleted through exact object-bound authority; not restorable.",
+            Sealing::Part => "Staged and permanently deleted, through exact object-bound authority where the location can be sealed; not restorable.",
+            Sealing::Nothing => "Staged and permanently deleted; not restorable.",
+        }
+        .to_owned();
+    }
+    let restorable = format!(
+        "Restorable with degu undo; a later clean may purge it after {TRASH_RETENTION_DAYS} days."
+    );
+    match sealing {
+        Sealing::Everything => {
+            format!("{restorable} Legacy path-based cleanup cannot delete it.")
+        }
+        Sealing::Part => {
+            format!("{restorable} Legacy path-based cleanup cannot delete the sealed locations.")
+        }
+        Sealing::Nothing => restorable,
+    }
+}
+
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_lowercase().chain(chars).collect()
+    })
+}
+
+fn print_mechanism(prepared: &PreparedClean, sealing: Sealing) -> Result<()> {
     let ui = prepared.settings.ui;
     let trash_dirs = clean_plan_trash_dirs(prepared)?;
     if !ui.stdout_is_terminal {
-        return print_mechanism_sentence(prepared, &trash_dirs, sealed_staging);
+        return print_mechanism_sentence(prepared, &trash_dirs, sealing);
     }
     stdoutln!(
         "{}",
@@ -89,20 +124,11 @@ fn print_mechanism(prepared: &PreparedClean, sealed_staging: bool) -> Result<()>
     // (`preparation.rs:205`), which returns before this is reached
     // (`execution.rs:117`). A branch on it printed nothing and said something
     // the execution did not do.
+    let text = mechanism_text(prepared.settings.purge, sealing);
     let mechanism = if prepared.settings.purge {
-        ui.toned_prose(
-            0,
-            "Sealed, staged, and permanently deleted through exact object-bound authority; not restorable.",
-            Tone::Destructive,
-        )
-    } else if sealed_staging {
-        ui.prose(&format!(
-            "Restorable with degu undo; a later clean may purge it after {TRASH_RETENTION_DAYS} days. Legacy path-based cleanup cannot delete it."
-        ))
+        ui.toned_prose(0, &text, Tone::Destructive)
     } else {
-        ui.prose(&format!(
-            "Restorable with degu undo; a later clean may purge it after {TRASH_RETENTION_DAYS} days."
-        ))
+        ui.prose(&text)
     };
     stdoutln!("{mechanism}")
 }
@@ -110,23 +136,14 @@ fn print_mechanism(prepared: &PreparedClean, sealed_staging: bool) -> Result<()>
 fn print_mechanism_sentence(
     prepared: &PreparedClean,
     trash_dirs: &[String],
-    sealed_staging: bool,
+    sealing: Sealing,
 ) -> Result<()> {
     // Same as `print_mechanism`: the unsupported variants were unreachable.
+    let text = lower_first(&mechanism_text(prepared.settings.purge, sealing));
     let mechanism = if prepared.settings.purge {
-        semantic::paint(
-            "sealed, staged, and permanently deleted through exact object-bound authority; not restorable.",
-            Tone::Destructive,
-            prepared.settings.ui.colors.stdout,
-        )
-    } else if sealed_staging {
-        format!(
-            "restorable with degu undo; a later clean may purge it after {TRASH_RETENTION_DAYS} days. Legacy path-based cleanup cannot delete it."
-        )
+        semantic::paint(text, Tone::Destructive, prepared.settings.ui.colors.stdout)
     } else {
-        format!(
-            "restorable with degu undo; a later clean may purge it after {TRASH_RETENTION_DAYS} days."
-        )
+        text
     };
     stdoutln!(
         "Plan: move {} ({}) to {} — {mechanism}",

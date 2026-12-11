@@ -5,11 +5,11 @@ use std::path::PathBuf;
 /// Runs the real CLI and native release binary against an existing uv cache.
 /// The caller supplies an audited binary and controls TMPDIR; no prune is run.
 #[test]
-#[ignore = "requires DEGU_TEST_UV_EXECUTABLE and DEGU_TEST_UV_CACHE_DIR for uv 0.12.3"]
+#[ignore = "requires DEGU_TEST_UV_EXECUTABLE and DEGU_TEST_UV_CACHE_DIR for uv 0.11.21 through 0.12.5"]
 fn official_uv_release_reaches_a_read_only_preview() {
     let executable = PathBuf::from(
         std::env::var_os("DEGU_TEST_UV_EXECUTABLE")
-            .expect("set DEGU_TEST_UV_EXECUTABLE to the official uv 0.12.3 binary"),
+            .expect("set DEGU_TEST_UV_EXECUTABLE to an official uv binary, 0.11.21 through 0.12.5"),
     );
     let cache = PathBuf::from(
         std::env::var_os("DEGU_TEST_UV_CACHE_DIR")
@@ -33,7 +33,11 @@ fn official_uv_release_reaches_a_read_only_preview() {
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["mode"], "dry_run");
-    assert_eq!(report["probe"]["version"], "0.12.3");
+    let version = report["probe"]["version"].as_str().unwrap();
+    assert!(
+        version.starts_with("0.11.") || version.starts_with("0.12."),
+        "{version}"
+    );
     assert_eq!(report["probe"]["arguments"], json!(["-V"]));
     assert_eq!(report["probe"]["uses_private_temporary_snapshot"], true);
     assert_eq!(report["cache_prune"]["start"], "not_started");

@@ -563,7 +563,7 @@ fn render_execution_human(document: &ExecutionDocument) -> String {
         lines.push(format!("Failure: {}", escape_terminal_text(error)));
         if outcome.status == "output_parse_failure" {
             lines.push(
-                "uv exited successfully, but its bounded output did not match the audited uv 0.12.3 contract; prune may already have completed."
+                "uv exited successfully, but its bounded output did not match what the audited uv releases print; prune may already have completed."
                     .to_owned(),
             );
         }

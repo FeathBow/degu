@@ -45,8 +45,8 @@ fn probe_fixture(
 #[test]
 fn probe_outcomes_map_to_a_supported_version_or_a_closed_failure() {
     assert_eq!(
-        parsed_probe_version(&NativeRunOutcome::Success(AUDITED_UV_PRUNE_VERSION)).unwrap(),
-        AUDITED_UV_PRUNE_VERSION
+        parsed_probe_version(&NativeRunOutcome::Success(UvVersion::new(0, 12, 3))).unwrap(),
+        UvVersion::new(0, 12, 3)
     );
     assert_eq!(
         parsed_probe_version(&NativeRunOutcome::Success(MINIMUM_UV_VERSION)).unwrap(),
@@ -93,8 +93,8 @@ fn probe_outcomes_map_to_a_supported_version_or_a_closed_failure() {
 #[test]
 fn the_token_reports_the_version_the_probe_produced() {
     let temp = private_tempdir();
-    let probed = probe_fixture(native_fixture(temp.path()), AUDITED_UV_PRUNE_VERSION).unwrap();
-    assert_eq!(probed.version(), AUDITED_UV_PRUNE_VERSION);
+    let probed = probe_fixture(native_fixture(temp.path()), UvVersion::new(0, 12, 3)).unwrap();
+    assert_eq!(probed.version(), UvVersion::new(0, 12, 3));
     probed.revalidate_path().unwrap();
 }
 

@@ -2,11 +2,6 @@
 use std::fmt;
 
 pub(super) const MINIMUM_UV_VERSION: UvVersion = UvVersion::new(0, 8, 19);
-/// The only cache-prune layout whose exact traversal and mutation contract is
-/// audited. A newer binary may pass the minimum-version probe, but native
-/// authority must remain unavailable until that version's prune implementation
-/// is separately audited.
-pub(crate) const AUDITED_UV_PRUNE_VERSION: UvVersion = UvVersion::new(0, 12, 3);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct UvVersion {

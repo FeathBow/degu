@@ -1,11 +1,14 @@
 //! Descriptor-bound authority for one explicitly selected uv cache root.
 //!
-//! This module proves only the filesystem scope audited for `uv 0.12.3 cache
-//! prune`. It neither declares nor executes an action. The command owner must
+//! This module proves only the filesystem scope read for `uv cache prune` in
+//! the releases [`crate::uv::audited_layout`] accepts. It neither declares nor executes an action. The command owner must
 //! supply one lexical root selection; discovery roots and quota-observation
 //! paths cannot construct this proof.
 
-use crate::uv::{AUDITED_UV_PRUNE_VERSION, ProbedUvExecutable, UvVersion};
+use crate::uv::{
+    ProbedUvExecutable, PruneLayout, SCAFFOLD_BUCKET, TRAVERSED_BUCKETS, UnauditedUv, UvVersion,
+    audited_layout,
+};
 use degu_adapters::RegisteredAdapter;
 use degu_core::ecosystem::DetectCtx;
 use rustix::fd::OwnedFd;
@@ -21,30 +24,6 @@ const MAX_VERIFIED_ENTRIES: usize = 1_000_000;
 const MAX_TRAVERSAL_DEPTH: usize = 256;
 const SHARED_WRITE_MASK: u32 = 0o022;
 const REQUIRED_DIRECTORY_MODE: u32 = 0o700;
-
-/// Exact `CacheBucket::to_str` values at uv commit
-/// `507230998c9541d67814b57463ac00e454ff6991` (tag `0.12.3`). A present
-/// current bucket must be a real, private directory even when ordinary prune
-/// does not descend into that particular bucket.
-const KNOWN_BUCKETS: [&str; 12] = [
-    "sdists-v9",
-    "flat-index-v4",
-    "git-v0",
-    "interpreter-v4",
-    "simple-v24",
-    "wheels-v6",
-    "archive-v0",
-    "builds-v0",
-    "environments-v2",
-    "python-v0",
-    "binaries-v0",
-    "osv-v0",
-];
-
-/// Ordinary, non-`--ci` prune descends into these buckets: source pruning and
-/// reference collection walk sdists/wheels; prune directly reads environments
-/// and archives. The remaining known buckets are recognized but not traversed.
-const TRAVERSED_BUCKETS: [&str; 4] = ["sdists-v9", "wheels-v6", "archive-v0", "environments-v2"];
 
 const SKIPPED_TOP_LEVEL_ENTRIES: [&str; 4] = ["CACHEDIR.TAG", ".gitignore", ".git", ".lock"];
 
@@ -85,6 +64,7 @@ impl UvCacheRootSelection {
 pub(crate) struct SealedUvCacheRoot {
     selection: UvCacheRootSelection,
     version: UvVersion,
+    layout: &'static PruneLayout,
     canonical_path: PathBuf,
     root: OwnedFd,
     identity: DirectoryIdentity,
@@ -112,15 +92,15 @@ impl SealedUvCacheRoot {
     }
 
     fn require_version(&self, version: UvVersion) -> Result<(), UvCacheRootSealError> {
-        if version == self.version && version == AUDITED_UV_PRUNE_VERSION {
+        if version == self.version {
             Ok(())
         } else {
             Err(UvCacheRootSealError::ExecutableVersionMismatch)
         }
     }
 
-    /// Revalidate both path attachment and every namespace uv 0.12.3 ordinary
-    /// prune can traverse. A failure is a pre-spawn refusal, not permission to
+    /// Revalidate both path attachment and every namespace this release's
+    /// ordinary prune can traverse. A failure is a pre-spawn refusal, not permission to
     /// fall back to an unsealed path.
     pub(crate) fn revalidate(&self) -> Result<(), UvCacheRootSealError> {
         let opened = open_selected_root(&self.selection)?;
@@ -147,7 +127,7 @@ impl SealedUvCacheRoot {
             &self.tag,
             &self.lock,
         )?;
-        verify_prune_namespace(&self.root, &self.canonical_path, &self.mount)
+        verify_prune_namespace(&self.root, &self.canonical_path, &self.mount, self.layout)
     }
 }
 
@@ -195,15 +175,12 @@ pub(crate) enum UvCacheRootSealError {
     SelectionMismatch,
     #[error("uv cache root contains HOME and would let prune delete user state")]
     ContainsHome,
-    #[error("uv cache root lacks the uv 0.12.3 `sdists-v9` scaffold")]
+    #[error("uv cache root lacks the `{SCAFFOLD_BUCKET}` bucket every audited uv release creates")]
     MissingUvScaffold,
     #[error("uv cache-root proof is not paired with the executable version that minted it")]
     ExecutableVersionMismatch,
-    #[error("uv {found} is not the exact prune layout audited by this build ({audited})")]
-    UnsupportedVersion {
-        found: UvVersion,
-        audited: UvVersion,
-    },
+    #[error("{0}")]
+    UnsupportedVersion(UnauditedUv),
     #[error("failed to inspect uv cache root at {path}: {source}")]
     Inspect {
         path: PathBuf,
@@ -332,25 +309,21 @@ fn seal_uv_cache_root_for_version(
     selection: UvCacheRootSelection,
     version: UvVersion,
 ) -> Result<SealedUvCacheRoot, UvCacheRootSealError> {
-    if version != AUDITED_UV_PRUNE_VERSION {
-        return Err(UvCacheRootSealError::UnsupportedVersion {
-            found: version,
-            audited: AUDITED_UV_PRUNE_VERSION,
-        });
-    }
+    let layout = audited_layout(version).map_err(UvCacheRootSealError::UnsupportedVersion)?;
     let opened = open_selected_root(&selection)?;
-    let buckets = seal_buckets(&opened.root, &opened.canonical_path, &opened.mount)?;
+    let buckets = seal_buckets(&opened.root, &opened.canonical_path, &opened.mount, layout)?;
     if !buckets.iter().any(|bucket| {
-        bucket.name == "sdists-v9" && matches!(&bucket.entry, EntrySeal::Present { .. })
+        bucket.name == SCAFFOLD_BUCKET && matches!(&bucket.entry, EntrySeal::Present { .. })
     }) {
         return Err(UvCacheRootSealError::MissingUvScaffold);
     }
     let tag = seal_cache_tag(&opened.root, &opened.canonical_path)?;
     let lock = seal_lock(&opened.root, &opened.canonical_path)?;
-    verify_prune_namespace(&opened.root, &opened.canonical_path, &opened.mount)?;
+    verify_prune_namespace(&opened.root, &opened.canonical_path, &opened.mount, layout)?;
     Ok(SealedUvCacheRoot {
         selection,
         version,
+        layout,
         canonical_path: opened.canonical_path,
         root: opened.root,
         identity: opened.identity,
@@ -399,10 +372,12 @@ fn seal_buckets(
     root: &OwnedFd,
     root_path: &Path,
     root_mount: &degu_walk::mount::MountIdentity,
+    layout: &PruneLayout,
 ) -> Result<Vec<BucketSeal>, UvCacheRootSealError> {
-    KNOWN_BUCKETS
-        .into_iter()
-        .map(|name| {
+    layout
+        .buckets()
+        .iter()
+        .map(|&name| {
             Ok(BucketSeal {
                 name,
                 entry: seal_directory_entry(root, root_path, name, root_mount)?,
@@ -637,6 +612,7 @@ fn verify_prune_namespace(
     root: &OwnedFd,
     root_path: &Path,
     root_mount: &degu_walk::mount::MountIdentity,
+    layout: &PruneLayout,
 ) -> Result<(), UvCacheRootSealError> {
     let mut budget = TraversalBudget::default();
     let entries = rustix::fs::Dir::read_from(root)
@@ -659,14 +635,13 @@ fn verify_prune_namespace(
             continue;
         }
         let Some(name_text) = name_text else {
-            // A non-UTF-8 top-level directory cannot equal a current bucket and
+            // A non-UTF-8 top-level directory cannot equal a bucket name and
             // is therefore a stale directory that prune recursively removes.
             let directory = open_verified_child(root, &name, &path, &stat, root_mount)?;
             verify_directory_tree(&directory, &path, root_mount, &mut budget, 1)?;
             continue;
         };
-        let known = KNOWN_BUCKETS.contains(&name_text);
-        if known && !TRAVERSED_BUCKETS.contains(&name_text) {
+        if layout.names(name_text) && !TRAVERSED_BUCKETS.contains(&name_text) {
             continue;
         }
         let directory = open_verified_child(root, &name, &path, &stat, root_mount)?;

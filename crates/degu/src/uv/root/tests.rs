@@ -99,7 +99,7 @@ fn unaudited_release_mints_nothing() {
     for unaudited in [
         UvVersion::new(0, 11, 19),
         UvVersion::new(0, 11, 20),
-        UvVersion::new(0, 12, 6),
+        UvVersion::new(0, 13, 15),
     ] {
         assert!(matches!(
             seal_uv_cache_root_for_version(selection(temp.path()), unaudited),
@@ -142,6 +142,38 @@ fn stale_bucket_follows_the_release() {
         ));
         assert!(seal_uv_cache_root_for_version(selection(&root), named_for).is_ok());
     }
+}
+
+/// 0.12.24 starts emptying `builds-v0`, so from that release the proof walks
+/// it; the release before names the same bucket and leaves it alone. A cache
+/// made by 0.13.14 has no `sdists-v9`, and one made by 0.12.3 is not a cache
+/// 0.13.14 made.
+#[test]
+fn later_release_walks_more() {
+    let temp = private_tempdir().unwrap();
+    let root = temp.path().join("root");
+    let shared = root.join("builds-v0").join("shared");
+    create_private_dir_all(&shared).unwrap();
+    create_private_dir(root.join("sdists-v9")).unwrap();
+    write_private_file(
+        root.join("CACHEDIR.TAG"),
+        b"Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+    std::fs::set_permissions(&shared, Permissions::from_mode(0o777)).unwrap();
+    assert!(seal_uv_cache_root_for_version(selection(&root), UvVersion::new(0, 12, 23)).is_ok());
+    assert!(matches!(
+        seal_uv_cache_root_for_version(selection(&root), UvVersion::new(0, 12, 24)),
+        Err(UvCacheRootSealError::UnsafePath { reason, .. })
+            if reason == "directory is group- or world-writable"
+    ));
+
+    assert!(matches!(
+        seal_uv_cache_root_for_version(selection(&root), LAST_AUDITED_UV),
+        Err(UvCacheRootSealError::MissingUvScaffold("sdists-v11"))
+    ));
+    std::fs::set_permissions(&shared, Permissions::from_mode(0o700)).unwrap();
+    create_private_dir(root.join("sdists-v11")).unwrap();
+    assert!(seal_uv_cache_root_for_version(selection(&root), LAST_AUDITED_UV).is_ok());
 }
 
 #[test]
@@ -265,7 +297,7 @@ fn root_requires_a_private_real_cachedir_tag() {
     );
     assert!(matches!(
         seal_uv_cache_root_for_version(selection(&no_scaffold), SAMPLE_UV),
-        Err(UvCacheRootSealError::MissingUvScaffold)
+        Err(UvCacheRootSealError::MissingUvScaffold("sdists-v9"))
     ));
 }
 
@@ -324,7 +356,7 @@ fn root_requires_private_effective_user_mutation_authority() {
 
 #[test]
 fn every_current_bucket_refuses_symlinks_and_non_directories() {
-    for &name in audited_layout(SAMPLE_UV).unwrap().buckets() {
+    for name in audited_layout(SAMPLE_UV).unwrap().buckets() {
         let temp = private_tempdir().unwrap();
         let root = temp.path().join("root");
         let outside = temp.path().join("outside");

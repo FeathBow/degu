@@ -5,12 +5,12 @@ use std::path::PathBuf;
 /// Runs the real CLI and native release binary against an existing uv cache.
 /// The caller supplies an audited binary and controls TMPDIR; no prune is run.
 #[test]
-#[ignore = "requires DEGU_TEST_UV_EXECUTABLE and DEGU_TEST_UV_CACHE_DIR for uv 0.11.21 through 0.12.5"]
+#[ignore = "requires DEGU_TEST_UV_EXECUTABLE and DEGU_TEST_UV_CACHE_DIR for uv 0.11.21 through 0.13.14"]
 fn official_uv_release_reaches_a_read_only_preview() {
-    let executable = PathBuf::from(
-        std::env::var_os("DEGU_TEST_UV_EXECUTABLE")
-            .expect("set DEGU_TEST_UV_EXECUTABLE to an official uv binary, 0.11.21 through 0.12.5"),
-    );
+    let executable =
+        PathBuf::from(std::env::var_os("DEGU_TEST_UV_EXECUTABLE").expect(
+            "set DEGU_TEST_UV_EXECUTABLE to an official uv binary, 0.11.21 through 0.13.14",
+        ));
     let cache = PathBuf::from(
         std::env::var_os("DEGU_TEST_UV_CACHE_DIR")
             .expect("set DEGU_TEST_UV_CACHE_DIR to an existing uv cache"),
@@ -35,7 +35,9 @@ fn official_uv_release_reaches_a_read_only_preview() {
     assert_eq!(report["mode"], "dry_run");
     let version = report["probe"]["version"].as_str().unwrap();
     assert!(
-        version.starts_with("0.11.") || version.starts_with("0.12."),
+        ["0.11.", "0.12.", "0.13."]
+            .iter()
+            .any(|minor| version.starts_with(minor)),
         "{version}"
     );
     assert_eq!(report["probe"]["arguments"], json!(["-V"]));

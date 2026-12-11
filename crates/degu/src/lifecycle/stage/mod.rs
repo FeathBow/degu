@@ -7,6 +7,8 @@ mod purge;
 mod route;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(in crate::lifecycle) use tests::finding_for_test;
 
 use crate::lifecycle::trash::Trash;
 use degu_core::ecosystem::DetectCtx;

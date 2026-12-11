@@ -20,7 +20,11 @@ pub(super) fn noop_recheck(_: &Finding) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn finding_for_test(path: PathBuf, bytes_allocated: u64, inodes: u64) -> Finding {
+pub(in crate::lifecycle) fn finding_for_test(
+    path: PathBuf,
+    bytes_allocated: u64,
+    inodes: u64,
+) -> Finding {
     let candidate = FindingCandidate {
         ecosystem: "test".to_string(),
         path,

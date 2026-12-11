@@ -39,6 +39,8 @@ The full set of relocation subdirectories is component-validated and preflighted
 
 The selector opens existing candidates descriptor-relatively and authenticates ownership, modes, ACL absence, certified backend, strong identity, parent binding, lock, and durability. It then inspects activation records and the exact recorded store. It never creates an anchor, store, activation record, or lifecycle state.
 
+An activation record names the anchor and the store by inode, creation time and filesystem. On macOS the kernel gives a device a number when it mounts it, and the number can differ after a restart, so a new record names the filesystem by a number made from the volume's UUID instead. A record written by an earlier release holds the kernel's number. It still opens while that number is unchanged, and it is not rewritten. When the anchor is the recorded directory by inode and creation time and only the number differs, `doctor` says that the device was renumbered; the account stays in `recovery_required`, because nothing adopts the new number yet.
+
 Selection is deterministic and fail-closed:
 
 1. one existing candidate is selected;

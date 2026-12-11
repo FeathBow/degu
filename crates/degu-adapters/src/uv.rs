@@ -77,7 +77,7 @@ fn require_absolute_normalized_root(path: &Path) -> Result<(), NativeCapabilityE
 /// because ordinary `clean` leaving the cache alone is not the same statement as degu
 /// being unable to reclaim it. A test in the `degu` crate holds the version here to the
 /// audited one, so raising that cannot leave this text behind.
-pub const CACHE_RATIONALE: &str = "uv download/build cache; uv coordinates cache mutations with locks and documents that editing the cache directly is never safe, so degu clean leaves it alone and choosing it in the review never prunes it. The explicit action is degu reclaim uv, which drives uv's own prune and accepts uv 0.11.21 through 0.12.5; it deletes through uv, so nothing reaches degu's trash and degu undo cannot restore it -- see degu reclaim uv --help. Installed environments unaffected.";
+pub const CACHE_RATIONALE: &str = "uv download/build cache; uv coordinates cache mutations with locks and documents that editing the cache directly is never safe, so degu clean leaves it alone and choosing it in the review never prunes it. The explicit action is degu reclaim uv, which drives uv's own prune and accepts uv 0.11.21 through 0.13.14; it deletes through uv, so nothing reaches degu's trash and degu undo cannot restore it -- see degu reclaim uv --help. Installed environments unaffected.";
 
 impl Ecosystem for Uv {
     fn cleanup_hint(&self) -> Option<CleanupHint> {

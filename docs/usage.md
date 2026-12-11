@@ -179,7 +179,7 @@ Because there is no background timer, a confirmed clean also runs the [seven-day
 
 ## Tool-native reclaim (advanced)
 
-Normal `clean` reports uv caches as **Not managed** because uv owns their internal cleanup rules. For uv 0.11.21 through 0.12.5, degu can validate and run the tool's fixed ordinary prune while keeping both authority inputs explicit:
+Normal `clean` reports uv caches as **Not managed** because uv owns their internal cleanup rules. For uv 0.11.21 through 0.13.14, degu can validate and run the tool's fixed ordinary prune while keeping both authority inputs explicit:
 
 ```sh
 degu reclaim uv -x /absolute/path/to/uv -c /absolute/path/to/uv-cache -n

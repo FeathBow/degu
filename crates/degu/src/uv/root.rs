@@ -5,10 +5,7 @@
 //! supply one lexical root selection; discovery roots and quota-observation
 //! paths cannot construct this proof.
 
-use crate::uv::{
-    ProbedUvExecutable, PruneLayout, SCAFFOLD_BUCKET, TRAVERSED_BUCKETS, UnauditedUv, UvVersion,
-    audited_layout,
-};
+use crate::uv::{ProbedUvExecutable, PruneLayout, UnauditedUv, UvVersion, audited_layout};
 use degu_adapters::RegisteredAdapter;
 use degu_core::ecosystem::DetectCtx;
 use rustix::fd::OwnedFd;
@@ -175,8 +172,8 @@ pub(crate) enum UvCacheRootSealError {
     SelectionMismatch,
     #[error("uv cache root contains HOME and would let prune delete user state")]
     ContainsHome,
-    #[error("uv cache root lacks the `{SCAFFOLD_BUCKET}` bucket every audited uv release creates")]
-    MissingUvScaffold,
+    #[error("uv cache root lacks the `{0}` bucket this uv release creates")]
+    MissingUvScaffold(&'static str),
     #[error("uv cache-root proof is not paired with the executable version that minted it")]
     ExecutableVersionMismatch,
     #[error("{0}")]
@@ -313,9 +310,9 @@ fn seal_uv_cache_root_for_version(
     let opened = open_selected_root(&selection)?;
     let buckets = seal_buckets(&opened.root, &opened.canonical_path, &opened.mount, layout)?;
     if !buckets.iter().any(|bucket| {
-        bucket.name == SCAFFOLD_BUCKET && matches!(&bucket.entry, EntrySeal::Present { .. })
+        bucket.name == layout.scaffold() && matches!(&bucket.entry, EntrySeal::Present { .. })
     }) {
-        return Err(UvCacheRootSealError::MissingUvScaffold);
+        return Err(UvCacheRootSealError::MissingUvScaffold(layout.scaffold()));
     }
     let tag = seal_cache_tag(&opened.root, &opened.canonical_path)?;
     let lock = seal_lock(&opened.root, &opened.canonical_path)?;
@@ -376,8 +373,8 @@ fn seal_buckets(
 ) -> Result<Vec<BucketSeal>, UvCacheRootSealError> {
     layout
         .buckets()
-        .iter()
-        .map(|&name| {
+        .into_iter()
+        .map(|name| {
             Ok(BucketSeal {
                 name,
                 entry: seal_directory_entry(root, root_path, name, root_mount)?,
@@ -641,7 +638,7 @@ fn verify_prune_namespace(
             verify_directory_tree(&directory, &path, root_mount, &mut budget, 1)?;
             continue;
         };
-        if layout.names(name_text) && !TRAVERSED_BUCKETS.contains(&name_text) {
+        if layout.names(name_text) && !layout.walks(name_text) {
             continue;
         }
         let directory = open_verified_child(root, &name, &path, &stat, root_mount)?;

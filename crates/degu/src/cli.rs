@@ -387,7 +387,7 @@ pub(crate) struct CleanArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum ReclaimCommand {
-    /// Validate, preview, or execute the fixed ordinary cache prune of uv 0.11.21 through 0.12.5
+    /// Validate, preview, or execute the fixed ordinary cache prune of uv 0.11.21 through 0.13.14
     #[command(after_help = RECLAIM_EXAMPLES)]
     Uv(ReclaimUvArgs),
 }

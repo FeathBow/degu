@@ -33,14 +33,23 @@ pub fn make_tree_non_shared_writable(root: &Path) -> std::io::Result<()> {
 )]
 #[cfg(target_os = "macos")]
 pub fn set_provenance_xattr(path: &Path) {
+    set_macos_xattr(path, c"com.apple.provenance", b"degu-test");
+}
+
+/// Plant one attribute by its exact name, for the names a purge treats one by one.
+#[allow(
+    dead_code,
+    reason = "shared support is compiled into integration-test crates that use different helpers"
+)]
+#[cfg(target_os = "macos")]
+pub fn set_macos_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) {
     use std::os::fd::AsRawFd;
     let file = std::fs::File::open(path).unwrap();
-    let value = b"degu-test";
     // SAFETY: the descriptor, name, and value buffer remain live for the syscall.
     let result = unsafe {
         libc::fsetxattr(
             file.as_raw_fd(),
-            c"com.apple.provenance".as_ptr(),
+            name.as_ptr(),
             value.as_ptr().cast(),
             value.len(),
             0,
@@ -50,7 +59,7 @@ pub fn set_provenance_xattr(path: &Path) {
     assert_eq!(
         result,
         0,
-        "failed to plant provenance: {}",
+        "failed to plant {name:?}: {}",
         std::io::Error::last_os_error()
     );
 }

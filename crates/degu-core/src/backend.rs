@@ -280,8 +280,8 @@ pub struct HeldTreePolicySummary {
     /// purge refuses. Proof schema v3 binds ordinary regular-file xattrs, and symlink
     /// xattrs fail closed at admission, so directory metadata is the one thing no
     /// proof covers and the one thing sealed purge still refuses — except the
-    /// provenance record macOS attaches itself, which grants nothing. A directory
-    /// carrying only that answers false here.
+    /// markers `admission` names, which grant nothing. A directory carrying only
+    /// those answers false here.
     pub directory_xattrs_block_purge: bool,
     pub assessed_at: SystemTime,
 }

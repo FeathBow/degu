@@ -19,7 +19,7 @@ pub(super) fn run(json: bool, ui: crate::runtime::Ui) -> Result<()> {
                 ui.colors,
             );
         }
-        output::print_human(&rows, &ctx.home, ui)?;
+        output::print_human(&rows, coverage, &ctx.home, ui)?;
         if should_print_outcomes(&rows, ui.stdout_is_terminal) {
             output::print_outcomes(&rows, ui)?;
         }

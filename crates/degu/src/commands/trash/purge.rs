@@ -29,7 +29,8 @@ fn purge_selected(args: TrashPurgeArgs, ui: Ui) -> Result<()> {
     }
     // Said before the plan, because a plan that reaches nothing reads like an
     // empty trash rather than a trash this environment cannot see.
-    if let Some(note) = crate::lifecycle::activated_store_coverage(&ctx).note() {
+    let coverage = crate::lifecycle::activated_store_coverage(&ctx);
+    if let Some(note) = coverage.note() {
         crate::presentation::print_stderr_note(
             crate::presentation::Severity::Warning,
             note,
@@ -53,7 +54,7 @@ fn purge_selected(args: TrashPurgeArgs, ui: Ui) -> Result<()> {
         validate_json_plan(&plan)?;
     } else {
         if !plan.has_housekeeping_scope() {
-            return stdoutln!("{}", super::output::TRASH_IS_EMPTY);
+            return stdoutln!("{}", super::output::empty_text(coverage));
         }
         print_plan(&plan, &ctx.home, ui.colors.stdout)?;
         flush_stdout()?;

@@ -216,3 +216,30 @@ fn a_store_symlinked_to_the_recorded_one_does_not_make_a_listing_complete() {
         "the listing reached nothing, so nothing may have moved"
     );
 }
+
+/// Only a view of the whole account may call the trash empty. The warning above an
+/// empty listing says the view is partial, and an empty-trash line under it would
+/// take that back.
+#[test]
+fn an_incomplete_listing_never_calls_the_trash_empty() {
+    let Some(fixture) = Sealed::new() else { return };
+    let said = |state: &Path, args: &[&str]| {
+        let out = fixture.run(state, args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Nothing is activated yet, so this environment sees all there is.
+    assert!(said(fixture.state.path(), &["trash", "list"]).contains("Trash is empty."));
+    fixture.stage();
+
+    let listed = said(fixture.elsewhere.path(), &["trash", "list"]);
+    assert!(!listed.contains("Trash is empty."), "{listed}");
+    assert!(listed.contains("does not show"), "{listed}");
+    let purged = said(fixture.elsewhere.path(), &["trash", "purge", "--yes"]);
+    assert!(!purged.contains("Trash is empty."), "{purged}");
+    assert_eq!(fixture.staged_entries(), 1);
+}

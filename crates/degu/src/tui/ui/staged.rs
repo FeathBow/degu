@@ -53,7 +53,8 @@ fn notice_lines(app: &App) -> Vec<Line<'static>> {
     let summary = staged.summary(cleaning);
     let mut lines = vec![
         Line::from(format!(
-            "Staged: {} · {}. Staged data still counts against quota.",
+            "{}: {} · {}. Staged data still counts against quota.",
+            staged_label(staged.coverage()),
             format::locations(summary.total.locations),
             format::plan_size(summary.total)
         ))
@@ -98,18 +99,30 @@ fn plan_line(label: &str, plan: Plan) -> Line<'static> {
     ))
 }
 
+/// A total over a view that is not the whole account is a total of that view.
+fn staged_label(coverage: crate::lifecycle::StoreCoverage) -> &'static str {
+    if coverage.is_complete() {
+        "Staged"
+    } else {
+        "Staged in this listing"
+    }
+}
+
 /// What the staged screen says about itself before any rows.
 ///
 /// The coverage note comes first and appears whether or not there are rows: a view
 /// showing some entries implies it is showing all of them just as an empty one
-/// implies there are none. The empty text only stands in for rows.
+/// implies there are none. The empty text only stands in for rows, and only a
+/// complete view may say the trash is empty.
 fn staged_prose(
     coverage: crate::lifecycle::StoreCoverage,
     empty: bool,
 ) -> (Option<&'static str>, Option<&'static str>) {
-    let empty_text = empty.then_some(
-        "The staging trash is empty. A confirmed clean puts findings here, where degu undo can still reach them.",
-    );
+    let empty_text = empty.then(|| {
+        coverage.unverified_empty().unwrap_or(
+            "The staging trash is empty. A confirmed clean puts findings here, where degu undo can still reach them.",
+        )
+    });
     (coverage.note(), empty_text)
 }
 
@@ -272,7 +285,7 @@ fn days(age: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::staged_prose;
+    use super::{staged_label, staged_prose};
     use crate::lifecycle::StoreCoverage;
 
     /// The screen has to say which of two different things an absence of rows
@@ -282,6 +295,7 @@ mod tests {
     fn the_staged_screen_separates_an_empty_account_from_an_incomplete_view() {
         assert_eq!(staged_prose(StoreCoverage::Complete, false), (None, None));
 
+        assert_eq!(staged_label(StoreCoverage::Complete), "Staged");
         let (note, empty) = staged_prose(StoreCoverage::Complete, true);
         assert!(note.is_none());
         assert!(
@@ -293,7 +307,13 @@ mod tests {
         for coverage in [StoreCoverage::Elsewhere, StoreCoverage::Unknown] {
             let (note, empty) = staged_prose(coverage, true);
             assert!(note.is_some(), "{coverage:?} empty screen said nothing");
-            assert!(empty.is_some());
+            let empty = empty.expect("empty text");
+            assert!(
+                !empty.starts_with("The staging trash"),
+                "{coverage:?}: {empty}"
+            );
+            assert!(empty.contains("does not show"), "{coverage:?}: {empty}");
+            assert_ne!(staged_label(coverage), "Staged");
 
             let (note, empty) = staged_prose(coverage, false);
             assert!(note.is_some(), "{coverage:?} populated screen said nothing");

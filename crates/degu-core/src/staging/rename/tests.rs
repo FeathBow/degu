@@ -5436,3 +5436,26 @@ fn wide_recovery() {
         assert!(!fixture.destination_root.exists());
     }
 }
+
+// The hardlink scratch is this run's own. A record in it that will not decode says
+// the scratch is broken, and reporting it as a broken manifest would send the
+// reader to the wrong file.
+#[test]
+fn broken_hardlink_scratch_is_named() {
+    type Fold = HeldTreeV3CollectError<std::convert::Infallible>;
+    let codec = Fold::Codec(ManifestV3CodecError::InvalidTag);
+    assert!(matches!(
+        hardlink_fold_error(TreeSidecarFoldError::Fold(codec)),
+        StagingRenameError::Sidecar(TreeSidecarError::InvalidScratch(_))
+    ));
+    let tree = Fold::Tree(HeldTreeError::PostChanged(PathBuf::from("linked")));
+    assert!(matches!(
+        hardlink_fold_error(TreeSidecarFoldError::Fold(tree)),
+        StagingRenameError::HeldTree(HeldTreeError::PostChanged(path)) if path == Path::new("linked")
+    ));
+    let sidecar = TreeSidecarError::InvalidScratch("run");
+    assert!(matches!(
+        hardlink_fold_error(TreeSidecarFoldError::Sidecar(sidecar)),
+        StagingRenameError::Sidecar(TreeSidecarError::InvalidScratch("run"))
+    ));
+}

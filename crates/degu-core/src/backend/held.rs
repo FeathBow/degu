@@ -2793,6 +2793,21 @@ impl HardlinkTopologyFold {
         }
     }
 
+    /// Takes one record of a sorted hardlink scratch as the scratch reader hands it
+    /// over. The reader keeps the sentinel to itself, so a record that decodes to
+    /// one here is not something this scratch could hold.
+    pub(crate) fn observe_scratch_record(
+        &mut self,
+        record: &[u8],
+    ) -> Result<(), HeldTreeV3CollectError<std::convert::Infallible>> {
+        let record = decode_hardlink_scratch_record(record)
+            .map_err(HeldTreeV3CollectError::Codec)?
+            .ok_or(HeldTreeV3CollectError::Codec(
+                ManifestV3CodecError::InvalidTag,
+            ))?;
+        self.observe(record).map_err(HeldTreeV3CollectError::Tree)
+    }
+
     pub(crate) fn observe(
         &mut self,
         record: HardlinkScratchObservation<'_>,
@@ -6982,7 +6997,7 @@ fn emit_manifest_entry_v3(entry: &ManifestEntry, emit: impl FnMut(&[u8])) {
 }
 
 /// Width of the mode field `emit_manifest_entry_v3_with_mode` writes.
-const V3_MODE_BYTES: usize = 4;
+pub(crate) const V3_MODE_BYTES: usize = 4;
 
 /// Where the mode field starts in a v3 record whose path is `path_len` bytes.
 ///
@@ -6996,7 +7011,7 @@ const V3_MODE_BYTES: usize = 4;
 /// device, inode and incarnation, then uid and gid. Changing that prefix
 /// changes this, and `v3_mode_offset_matches_the_emitted_prefix` is what says so
 /// — without it the two agree only by memory, 3 600 lines apart.
-fn v3_mode_offset(path_len: usize) -> Option<usize> {
+pub(crate) fn v3_mode_offset(path_len: usize) -> Option<usize> {
     const PATH_LEN_BYTES: usize = 8;
     const KIND_BYTES: usize = 1;
     const IDENTITY_BYTES: usize = 8 + 8 + 8;

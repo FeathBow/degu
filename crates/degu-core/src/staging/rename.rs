@@ -9,9 +9,8 @@ use crate::authority::TransactionState;
 use crate::backend::held::{
     HardlinkTopologyFold, HeldTreeError, HeldTreeLimits, HeldTreeSealError, HeldTreeV3CollectError,
     ManifestV3CodecError, PendingV3Inventory, PreSealDirectoryPlanRecord, PreSealV3Inventory,
-    StreamedV3Inventory, StructureEvidence, decode_hardlink_scratch_record,
-    decode_pre_seal_directory_plan_record, directory_plan_chain_holds_parent,
-    extend_directory_plan_chain, hardlink_scratch_sentinel_record,
+    StreamedV3Inventory, StructureEvidence, decode_pre_seal_directory_plan_record,
+    directory_plan_chain_holds_parent, extend_directory_plan_chain,
     structure_evidence_from_v3_record,
 };
 use crate::backend::{
@@ -28,8 +27,9 @@ type DirectoryPlanTestCallback = Box<dyn FnOnce(&TreeDirectoryPlan)>;
 #[cfg(test)]
 type TreeSealTestCallback = Box<dyn FnMut(u64)>;
 use crate::seal::sidecar::{
-    TreeManifestFoldError, TreeManifestScratchBuildError, TreeSidecarCommitment, TreeSidecarError,
-    TreeSidecarFoldError, TreeSidecarStore, TreeStructureScratchCursor,
+    TreeManifestFoldError, TreeManifestScratch, TreeManifestScratchBuildError,
+    TreeSidecarCommitment, TreeSidecarError, TreeSidecarFoldError, TreeSidecarStore,
+    TreeStructureScratchCursor,
 };
 use crate::seal::wal::{
     AppendError, DurableSourceParentStrategy, DurableTreeManifest, RecoverySession, SealWal,
@@ -560,38 +560,21 @@ pub(crate) fn execute_prepared_rename<'a>(
         .map_err(classify_source_parent)?;
     wal.transition_staging_foundation(transaction, TransactionState::ParentSealed)?;
 
-    let produced =
-        sidecars.build_sorted_manifest_scratch_with_output(wal, transaction, |emit_record| {
-            let parent = certify_duplicate(&binding.source_parent)
-                .map_err(PostSealProducerError::Binding)?;
+    let (mut pre_seal_scratch, collected_pre_seal) = collect_manifest_scratch(
+        wal,
+        sidecars,
+        transaction,
+        &binding,
+        |parent, basename, emit_record| {
             PendingV3Inventory::collect_pre_seal(
                 parent,
-                binding.metadata.source_basename(),
+                basename,
                 crate::backend::held_tree_protected_names(),
                 HeldTreeLimits::default(),
                 emit_record,
             )
-            .map_err(PostSealProducerError::Collect)
-        });
-    let (mut pre_seal_scratch, collected_pre_seal) = match produced {
-        Ok(produced) => produced,
-        Err(TreeManifestScratchBuildError::Sidecar(error)) => {
-            let _ = sidecars.cleanup_unpublished(wal);
-            return Err(StagingRenameError::Sidecar(error));
-        }
-        Err(TreeManifestScratchBuildError::Produce(PostSealProducerError::Binding(error))) => {
-            let _ = sidecars.cleanup_unpublished(wal);
-            return Err(StagingRenameError::Binding(error));
-        }
-        Err(TreeManifestScratchBuildError::Produce(PostSealProducerError::Collect(error))) => {
-            let _ = sidecars.cleanup_unpublished(wal);
-            return Err(match error {
-                HeldTreeV3CollectError::Tree(error) => StagingRenameError::HeldTree(error),
-                HeldTreeV3CollectError::Codec(error) => StagingRenameError::ManifestCodec(error),
-                HeldTreeV3CollectError::Emit(error) => StagingRenameError::Sidecar(error),
-            });
-        }
-    };
+        },
+    )?;
     let directory_count = collected_pre_seal.directory_count();
     let directory_plan_build =
         sidecars.build_directory_plan_with_output(wal, transaction, directory_count, |emit| {
@@ -605,11 +588,7 @@ pub(crate) fn execute_prepared_rename<'a>(
         }
         Err(TreeManifestScratchBuildError::Produce(error)) => {
             let _ = sidecars.cleanup_unpublished(wal);
-            return Err(match error {
-                HeldTreeV3CollectError::Tree(error) => StagingRenameError::HeldTree(error),
-                HeldTreeV3CollectError::Codec(error) => StagingRenameError::ManifestCodec(error),
-                HeldTreeV3CollectError::Emit(error) => StagingRenameError::Sidecar(error),
-            });
+            return Err(error.into());
         }
     };
     if let Err(error) = directory_plan.authenticate() {
@@ -652,15 +631,7 @@ pub(crate) fn execute_prepared_rename<'a>(
             );
             let primary = match error {
                 TreeSidecarFoldError::Sidecar(error) => StagingRenameError::Sidecar(error),
-                TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Tree(error)) => {
-                    StagingRenameError::HeldTree(error)
-                }
-                TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Codec(error)) => {
-                    StagingRenameError::ManifestCodec(error)
-                }
-                TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Emit(error)) => {
-                    StagingRenameError::Sidecar(error)
-                }
+                TreeSidecarFoldError::Fold(error) => error.into(),
             };
             let _ = sidecars.cleanup_unpublished(wal);
             authenticated.map_err(StagingRenameError::Sidecar)?;
@@ -672,14 +643,7 @@ pub(crate) fn execute_prepared_rename<'a>(
         transaction,
         pre_seal_hardlink_scratch,
         HardlinkTopologyFold::new(),
-        |groups, record| {
-            let record = decode_hardlink_scratch_record(record)
-                .map_err(HeldTreeV3CollectError::<std::convert::Infallible>::Codec)?
-                .ok_or(HeldTreeV3CollectError::Codec(
-                    ManifestV3CodecError::InvalidTag,
-                ))?;
-            groups.observe(record).map_err(HeldTreeV3CollectError::Tree)
-        },
+        HardlinkTopologyFold::observe_scratch_record,
     );
     let pre_seal_hardlinks = match pre_seal_hardlinks {
         Ok(fold) => match fold.finish() {
@@ -696,18 +660,7 @@ pub(crate) fn execute_prepared_rename<'a>(
             }
         },
         Err(error) => {
-            let primary = match error {
-                TreeSidecarFoldError::Sidecar(error) => StagingRenameError::Sidecar(error),
-                TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Tree(error)) => {
-                    StagingRenameError::HeldTree(error)
-                }
-                TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Codec(_)) => {
-                    StagingRenameError::Sidecar(TreeSidecarError::InvalidScratch(
-                        "hardlink scratch record validation failed",
-                    ))
-                }
-                TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Emit(never)) => match never {},
-            };
+            let primary = hardlink_fold_error(error);
             let authenticated = sidecars.fingerprint_sorted_manifest_scratch(
                 wal,
                 transaction,
@@ -948,38 +901,21 @@ pub(crate) fn execute_prepared_rename<'a>(
             hook();
         }
     });
-    let produced =
-        sidecars.build_sorted_manifest_scratch_with_output(wal, transaction, |emit_record| {
-            let parent = certify_duplicate(&binding.source_parent)
-                .map_err(PostSealProducerError::Binding)?;
+    let (mut scratch, pending) = collect_manifest_scratch(
+        wal,
+        sidecars,
+        transaction,
+        &binding,
+        |parent, basename, emit_record| {
             PendingV3Inventory::collect(
                 parent,
-                binding.metadata.source_basename(),
+                basename,
                 crate::backend::held_tree_protected_names(),
                 HeldTreeLimits::default(),
                 emit_record,
             )
-            .map_err(PostSealProducerError::Collect)
-        });
-    let (mut scratch, pending) = match produced {
-        Ok(produced) => produced,
-        Err(TreeManifestScratchBuildError::Sidecar(error)) => {
-            let _ = sidecars.cleanup_unpublished(wal);
-            return Err(StagingRenameError::Sidecar(error));
-        }
-        Err(TreeManifestScratchBuildError::Produce(PostSealProducerError::Binding(error))) => {
-            let _ = sidecars.cleanup_unpublished(wal);
-            return Err(StagingRenameError::Binding(error));
-        }
-        Err(TreeManifestScratchBuildError::Produce(PostSealProducerError::Collect(error))) => {
-            let _ = sidecars.cleanup_unpublished(wal);
-            return Err(match error {
-                HeldTreeV3CollectError::Tree(error) => StagingRenameError::HeldTree(error),
-                HeldTreeV3CollectError::Codec(error) => StagingRenameError::ManifestCodec(error),
-                HeldTreeV3CollectError::Emit(error) => StagingRenameError::Sidecar(error),
-            });
-        }
-    };
+        },
+    )?;
     let pending_manifest =
         match sidecars.fingerprint_sorted_manifest_scratch(wal, transaction, &mut scratch) {
             Ok(manifest) => manifest,
@@ -1008,18 +944,14 @@ pub(crate) fn execute_prepared_rename<'a>(
                 return Err(StagingRenameError::Sidecar(error));
             }
         };
-    let hardlink_build =
-        sidecars.build_sorted_hardlink_scratch_with_output(wal, transaction, |emit_hardlink| {
-            emit_hardlink(hardlink_scratch_sentinel_record()).map_err(|error| {
-                TreeManifestFoldError::Fold(HeldTreeV3CollectError::Emit(error))
-            })?;
-            sidecars.read_manifest_v3_fold(
-                commitment,
-                pending_manifest,
-                finalizer,
-                |finalizer, record| finalizer.observe(record, emit_hardlink),
-            )
-        });
+    let hardlink_build = sidecars.build_sorted_hardlink_scratch_from_published(
+        wal,
+        transaction,
+        commitment,
+        pending_manifest,
+        finalizer,
+        |finalizer, record, emit_hardlink| finalizer.observe(record, emit_hardlink),
+    );
     let (hardlink_scratch, (finalizer, authenticated_manifest)) = match hardlink_build {
         Ok(result) => result,
         Err(error) => {
@@ -1034,15 +966,9 @@ pub(crate) fn execute_prepared_rename<'a>(
                 TreeManifestScratchBuildError::Produce(
                     TreeManifestFoldError::FingerprintMismatch,
                 ) => StagingRenameError::ManifestMismatch,
-                TreeManifestScratchBuildError::Produce(TreeManifestFoldError::Fold(
-                    HeldTreeV3CollectError::Tree(error),
-                )) => StagingRenameError::HeldTree(error),
-                TreeManifestScratchBuildError::Produce(TreeManifestFoldError::Fold(
-                    HeldTreeV3CollectError::Codec(error),
-                )) => StagingRenameError::ManifestCodec(error),
-                TreeManifestScratchBuildError::Produce(TreeManifestFoldError::Fold(
-                    HeldTreeV3CollectError::Emit(error),
-                )) => StagingRenameError::Sidecar(error),
+                TreeManifestScratchBuildError::Produce(TreeManifestFoldError::Fold(error)) => {
+                    error.into()
+                }
             };
             let authenticated =
                 authenticate_streamed_v3_manifest(sidecars, commitment, pending_manifest);
@@ -1056,30 +982,12 @@ pub(crate) fn execute_prepared_rename<'a>(
         transaction,
         hardlink_scratch,
         HardlinkTopologyFold::new(),
-        |groups, record| {
-            let record = decode_hardlink_scratch_record(record)
-                .map_err(HeldTreeV3CollectError::<std::convert::Infallible>::Codec)?
-                .ok_or(HeldTreeV3CollectError::Codec(
-                    ManifestV3CodecError::InvalidTag,
-                ))?;
-            groups.observe(record).map_err(HeldTreeV3CollectError::Tree)
-        },
+        HardlinkTopologyFold::observe_scratch_record,
     );
     let hardlink_fold = match hardlink_fold {
         Ok(fold) => fold,
         Err(error) => {
-            let primary = match error {
-                TreeSidecarFoldError::Sidecar(error) => StagingRenameError::Sidecar(error),
-                TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Tree(error)) => {
-                    StagingRenameError::HeldTree(error)
-                }
-                TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Codec(_)) => {
-                    StagingRenameError::Sidecar(TreeSidecarError::InvalidScratch(
-                        "hardlink scratch record validation failed",
-                    ))
-                }
-                TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Emit(never)) => match never {},
-            };
+            let primary = hardlink_fold_error(error);
             authenticate_streamed_v3_manifest(sidecars, commitment, pending_manifest)?;
             return Err(primary);
         }
@@ -1218,6 +1126,73 @@ pub(crate) fn execute_prepared_rename<'a>(
         _destination_parent_evidence: binding.destination_parent_held,
         _sealed_tree: post_seal,
     })
+}
+
+/// Walks the bound source into a sorted manifest scratch, through `collect`.
+///
+/// The walk runs before and after the tree is sealed, and differs only in what it
+/// keeps beside the records. Whatever fails, the scratch it wrote is swept before
+/// the error leaves, so neither caller has that to remember.
+fn collect_manifest_scratch<T>(
+    wal: &mut SealWal<RecoverySession>,
+    sidecars: &TreeSidecarStore,
+    transaction: TransactionId,
+    binding: &PreparedRootBinding,
+    collect: impl FnOnce(
+        HeldLocalBackendEvidence,
+        &OsStr,
+        &mut dyn FnMut(&[u8]) -> Result<(), TreeSidecarError>,
+    ) -> Result<T, HeldTreeV3CollectError<TreeSidecarError>>,
+) -> Result<(TreeManifestScratch, T), StagingRenameError> {
+    let produced =
+        sidecars.build_sorted_manifest_scratch_with_output(wal, transaction, |emit_record| {
+            let parent = certify_duplicate(&binding.source_parent)
+                .map_err(PostSealProducerError::Binding)?;
+            collect(parent, binding.metadata.source_basename(), emit_record)
+                .map_err(PostSealProducerError::Collect)
+        });
+    produced.map_err(|error| {
+        let _ = sidecars.cleanup_unpublished(wal);
+        match error {
+            TreeManifestScratchBuildError::Sidecar(error) => StagingRenameError::Sidecar(error),
+            TreeManifestScratchBuildError::Produce(PostSealProducerError::Binding(error)) => {
+                StagingRenameError::Binding(error)
+            }
+            TreeManifestScratchBuildError::Produce(PostSealProducerError::Collect(error)) => {
+                error.into()
+            }
+        }
+    })
+}
+
+impl From<HeldTreeV3CollectError<TreeSidecarError>> for StagingRenameError {
+    fn from(error: HeldTreeV3CollectError<TreeSidecarError>) -> Self {
+        match error {
+            HeldTreeV3CollectError::Tree(error) => Self::HeldTree(error),
+            HeldTreeV3CollectError::Codec(error) => Self::ManifestCodec(error),
+            HeldTreeV3CollectError::Emit(error) => Self::Sidecar(error),
+        }
+    }
+}
+
+/// What a failed fold of the hardlink scratch is reported as. The scratch is this
+/// run's own, so a record in it that does not decode is a broken scratch and not a
+/// broken manifest.
+fn hardlink_fold_error(
+    error: TreeSidecarFoldError<HeldTreeV3CollectError<std::convert::Infallible>>,
+) -> StagingRenameError {
+    match error {
+        TreeSidecarFoldError::Sidecar(error) => StagingRenameError::Sidecar(error),
+        TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Tree(error)) => {
+            StagingRenameError::HeldTree(error)
+        }
+        TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Codec(_)) => {
+            StagingRenameError::Sidecar(TreeSidecarError::InvalidScratch(
+                "hardlink scratch record validation failed",
+            ))
+        }
+        TreeSidecarFoldError::Fold(HeldTreeV3CollectError::Emit(never)) => match never {},
+    }
 }
 
 fn authenticate_streamed_v3_manifest(

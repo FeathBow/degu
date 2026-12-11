@@ -2064,6 +2064,46 @@ fn hardlink_scratch_codec_preserves_non_utf8_paths_without_ownership_leakage() {
     assert_eq!(decoded.observation, observation);
 }
 
+// The scratch reader keeps the sentinel to itself, so one that reaches the fold is
+// a record this scratch could not hold. Skipping it would let a scratch with a
+// second sentinel pass for one without.
+#[test]
+fn fold_refuses_a_sentinel() {
+    let observation = RegularFileObservation {
+        identity: NodeIdentity {
+            kind: NodeKind::Regular,
+            device: 7,
+            inode: 11,
+            incarnation: 13,
+        },
+        uid: 17,
+        gid: 19,
+        mode: 0o600,
+        size: 3,
+        nlink: 1,
+        mtime_sec: 23,
+        mtime_nsec: 29,
+        ctime_sec: 31,
+        ctime_nsec: 37,
+        sha256: Some([0x41; 32]),
+        xattrs: empty_regular_xattr_proof(),
+    };
+    let mut encoded = Vec::new();
+    encode_hardlink_scratch_record(Path::new("file"), observation, &mut encoded).unwrap();
+    let mut fold = HardlinkTopologyFold::new();
+    assert!(fold.observe_scratch_record(&encoded).is_ok());
+    assert!(matches!(
+        fold.observe_scratch_record(hardlink_scratch_sentinel_record()),
+        Err(HeldTreeV3CollectError::Codec(
+            ManifestV3CodecError::InvalidTag
+        ))
+    ));
+    assert!(matches!(
+        fold.observe_scratch_record(&encoded[..encoded.len() - 1]),
+        Err(HeldTreeV3CollectError::Codec(_))
+    ));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn internal_non_utf8_alias_path_is_preserved() {

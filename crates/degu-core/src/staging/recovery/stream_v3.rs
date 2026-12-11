@@ -1,9 +1,8 @@
 use super::*;
 use crate::backend::held::{
-    HardlinkTopologyFold, HeldTreeV3CollectError, ManifestV3CodecError, ManifestV3Record,
-    ManifestV3RecordKind, ManifestV3StreamError, PendingV3Inventory, StreamedV3Inventory,
-    StructureEvidence, V3PurgePlanBuilder, decode_hardlink_scratch_record,
-    hardlink_scratch_sentinel_record, structure_evidence_from_v3_record,
+    HardlinkTopologyFold, HeldTreeV3CollectError, ManifestV3Record, ManifestV3RecordKind,
+    ManifestV3StreamError, PendingV3Inventory, StreamedV3Inventory, StructureEvidence,
+    V3PurgePlanBuilder, structure_evidence_from_v3_record,
 };
 use crate::seal::sidecar::{
     TreeManifestFoldError, TreeManifestScratchBuildError, TreePurgePlan, TreeSidecarCommitment,
@@ -150,12 +149,12 @@ fn normalize_collected_record(
     let kind_offset = 8_usize
         .checked_add(path_len)
         .ok_or(RecoveryRebindError::UndoManifestChanged)?;
-    // kind(1) + device(8) + inode(8) + incarnation(8) + uid(4) + gid(4)
-    let mode_offset = kind_offset
-        .checked_add(1 + 24 + 4 + 4)
+    // The encoder's own account of where the mode lies, which its test holds to
+    // the bytes it emits. A copy of the arithmetic here would have no such test.
+    let mode_offset = crate::backend::held::v3_mode_offset(path_len)
         .ok_or(RecoveryRebindError::UndoManifestChanged)?;
     let mode_end = mode_offset
-        .checked_add(4)
+        .checked_add(crate::backend::held::V3_MODE_BYTES)
         .ok_or(RecoveryRebindError::UndoManifestChanged)?;
     let kind = *record
         .get(kind_offset)
@@ -434,35 +433,31 @@ pub(super) fn verify_rebound_v3(
         ));
     }
 
-    let hardlink_build =
-        sidecars.build_sorted_hardlink_scratch_with_output(wal, transaction, |emit_hardlink| {
-            emit_hardlink(hardlink_scratch_sentinel_record()).map_err(|error| {
-                TreeManifestFoldError::Fold(HeldTreeV3CollectError::Emit(error))
-            })?;
-            sidecars.read_manifest_v3_fold(
-                commitment,
-                expected_manifest,
-                finalizer,
-                |finalizer, record| {
-                    let observed_mode = if record.kind == ManifestV3RecordKind::Directory {
-                        let path = Path::new(OsStr::from_bytes(record.path));
-                        Some(
-                            modes
-                                .get(path)
-                                .map_err(|_| {
-                                    HeldTreeV3CollectError::Tree(HeldTreeError::PostChanged(
-                                        path.to_path_buf(),
-                                    ))
-                                })?
-                                .0,
-                        )
-                    } else {
-                        None
-                    };
-                    finalizer.observe_with_directory_mode(record, observed_mode, emit_hardlink)
-                },
-            )
-        });
+    let hardlink_build = sidecars.build_sorted_hardlink_scratch_from_published(
+        wal,
+        transaction,
+        commitment,
+        expected_manifest,
+        finalizer,
+        |finalizer, record, emit_hardlink| {
+            let observed_mode = if record.kind == ManifestV3RecordKind::Directory {
+                let path = Path::new(OsStr::from_bytes(record.path));
+                Some(
+                    modes
+                        .get(path)
+                        .map_err(|_| {
+                            HeldTreeV3CollectError::Tree(HeldTreeError::PostChanged(
+                                path.to_path_buf(),
+                            ))
+                        })?
+                        .0,
+                )
+            } else {
+                None
+            };
+            finalizer.observe_with_directory_mode(record, observed_mode, emit_hardlink)
+        },
+    );
     let (hardlink_scratch, (finalizer, authenticated)) = match hardlink_build {
         Ok(value) => value,
         Err(error) => {
@@ -498,16 +493,7 @@ pub(super) fn verify_rebound_v3(
         transaction,
         hardlink_scratch,
         (),
-        |(), record| {
-            let record = decode_hardlink_scratch_record(record)
-                .map_err(HeldTreeV3CollectError::<Infallible>::Codec)?
-                .ok_or(HeldTreeV3CollectError::Codec(
-                    ManifestV3CodecError::InvalidTag,
-                ))?;
-            hardlink_groups
-                .observe(record)
-                .map_err(HeldTreeV3CollectError::Tree)
-        },
+        |(), record| hardlink_groups.observe_scratch_record(record),
     );
     match hardlink_fold {
         Ok(()) => {}

@@ -34,7 +34,7 @@ pub(crate) use scratch::{
     disarm_sweep_sync, fail_sweep_sync,
 };
 pub(crate) use scratch::{
-    TreeManifestScratchBuildError, TreePurgePlan, TreeStructureScratchCursor,
+    TreeManifestScratch, TreeManifestScratchBuildError, TreePurgePlan, TreeStructureScratchCursor,
 };
 
 const MAGIC: &[u8; 4] = b"DHTS";

@@ -2476,6 +2476,19 @@ impl CollectedPreSealV3Inventory {
         self.directories.len() as u64
     }
 
+    /// The first directory, in walk order, that its group or anyone else can
+    /// write to. The root's path is empty.
+    ///
+    /// This is the scan's rule, asked of the modes this walk held. A finding
+    /// with such a directory is report-only, so a tree that has one now gained
+    /// it after the scan.
+    pub(crate) fn shared_writable_directory(&self) -> Option<&Path> {
+        self.directories
+            .iter()
+            .find(|directory| directory.observed_mode & 0o022 != 0)
+            .map(|directory| directory.relative_path.as_path())
+    }
+
     /// Emits the plan in the order the walk left it, which is depth-first: a
     /// directory is followed by its own subtree and by nothing else.
     ///

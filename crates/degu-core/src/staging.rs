@@ -294,6 +294,7 @@ pub struct ForwardStagingRequest {
     destination_basename: std::ffi::OsString,
     production_association: Option<ProductionAssociation>,
     recovery_anchor: Option<PathBuf>,
+    refuse_shared_directories: bool,
 }
 
 impl ForwardStagingRequest {
@@ -319,7 +320,18 @@ impl ForwardStagingRequest {
             destination_basename,
             production_association: None,
             recovery_anchor: None,
+            refuse_shared_directories: false,
         }
+    }
+
+    /// Refuse a tree that has a directory its group or anyone else can write
+    /// to, before any directory in it is sealed. A caller whose scan keeps such
+    /// trees out of a clean asks for this, because the tree can gain one
+    /// between the scan and the staging, and a staging killed partway through
+    /// such a tree cannot be rolled back.
+    pub fn refusing_shared_directories(mut self) -> Self {
+        self.refuse_shared_directories = true;
+        self
     }
 
     /// Attaches the lifecycle grouping to the same first durable frame that
@@ -358,6 +370,11 @@ impl ForwardStagingRequest {
             self.production_association,
             self.recovery_anchor,
         )?;
+        let binding = if self.refuse_shared_directories {
+            binding.refusing_shared_directories()
+        } else {
+            binding
+        };
         Ok((binding, recovery))
     }
 }
@@ -765,6 +782,16 @@ impl ForwardStagingError {
 
     pub fn disposition(&self) -> ForwardFailureDisposition {
         self.disposition
+    }
+
+    /// The walk found a directory its group or anyone else can write to, and the
+    /// request asked for such a tree to be refused.
+    pub fn found_shared_directory(&self) -> bool {
+        matches!(
+            self.source
+                .downcast_ref::<crate::staging::rename::StagingRenameError>(),
+            Some(crate::staging::rename::StagingRenameError::SharedWritableDirectory(_))
+        )
     }
 
     /// Convenience projection for callers that only need a safe terminal state.

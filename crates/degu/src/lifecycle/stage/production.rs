@@ -590,7 +590,8 @@ fn execute_reserved(
         destination_basename,
     )
     .with_production_association(association)
-    .with_recovery_anchor(policy.recovery_anchor.clone());
+    .with_recovery_anchor(policy.recovery_anchor.clone())
+    .refusing_shared_directories();
     let transaction = random_unused_transaction(run.engine)
         .map_err(|error| (error.to_string(), ForwardFailureDisposition::NotStarted))?;
 
@@ -629,6 +630,23 @@ fn execute_reserved(
             return Err((
                 format!(
                     "no room for its log and sidecar, so it stays where it was: {}",
+                    root_cause(&error)
+                ),
+                error.disposition(),
+            ));
+        }
+        Err(error)
+            if error.found_shared_directory()
+                && matches!(
+                    error.disposition(),
+                    ForwardFailureDisposition::Terminal(
+                        TransactionState::RolledBack | TransactionState::Restored
+                    )
+                ) =>
+        {
+            return Err((
+                format!(
+                    "it changed after the scan, so it stays where it was: {}",
                     root_cause(&error)
                 ),
                 error.disposition(),

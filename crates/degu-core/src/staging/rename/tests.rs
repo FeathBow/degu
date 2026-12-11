@@ -4430,6 +4430,70 @@ fn tree_room_refusal() {
     assert!(wal_len(&fixture) <= limit);
 }
 
+/// The fixture's tree has a group-writable directory below a group-writable
+/// root, the shape whose rollback cannot be finished once a staging is killed
+/// partway through its seals. A request that asks for such a tree to be refused
+/// gets it back untouched: nothing in the tree is sealed, and the source
+/// parent's seal is undone. Narrowing the two directories lets the same request
+/// commit, and without the request the engine stages the tree as it always did.
+#[test]
+fn shared_directory_refused() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    set_mode(&fixture.source_parent, 0o700);
+    let child = fixture.source_root.join("child");
+    let request = || {
+        fixture
+            .forward_request("root", "staged")
+            .with_production_association(ProductionAssociation::new("group".into()).unwrap())
+            .with_recovery_anchor(fixture.base.clone())
+    };
+    let mut ready = fixture.ready_engine();
+
+    for (root_mode, child_mode, named) in [(0o770, 0o750, "."), (0o750, 0o770, "child")] {
+        set_mode(&fixture.source_root, root_mode);
+        set_mode(&child, child_mode);
+        let transaction = TransactionId([0x70 + (root_mode == 0o750) as u8; 16]);
+        let error = ready
+            .stage_to_verified_commit(transaction, request().refusing_shared_directories())
+            .unwrap_err();
+        assert!(error.found_shared_directory(), "{error}");
+        assert!(
+            error
+                .to_string()
+                .ends_with(&format!("or by others: {named}")),
+            "{error}"
+        );
+        assert_eq!(
+            error.disposition(),
+            ForwardFailureDisposition::Terminal(TransactionState::Restored),
+            "{error}"
+        );
+        assert_eq!(mode(&fixture.source_parent), 0o700);
+        assert_eq!(mode(&fixture.source_root), root_mode);
+        assert_eq!(mode(&child), child_mode);
+        assert!(child.join("data").is_file());
+    }
+
+    set_mode(&fixture.source_root, 0o750);
+    set_mode(&child, 0o750);
+    let private = TransactionId([0x72; 16]);
+    ready
+        .stage_to_verified_commit(private, request().refusing_shared_directories())
+        .unwrap();
+    let token = ready.verified_undo_token(private, "group").unwrap();
+    ready
+        .undo_verified(token, verified_undo_request(&fixture))
+        .unwrap();
+
+    set_mode(&fixture.source_root, 0o770);
+    set_mode(&child, 0o770);
+    ready
+        .stage_to_verified_commit(TransactionId([0x73; 16]), request())
+        .unwrap();
+}
+
 /// Given exactly the room admission asks for, a staging transaction commits
 /// and its entry is then undone, every frame of it inside the limit. One byte
 /// less and it never seals a directory: it is refused and rolled back at once.

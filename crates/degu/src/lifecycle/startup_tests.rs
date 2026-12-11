@@ -354,6 +354,112 @@ fn production_clean_reaches_verified_commit_outside_home_on_the_same_mount() {
     assert!(!sealed.parent().unwrap().join(".claims/9999").exists());
 }
 
+/// A finding for `path` as the scan reports a tree with no directory that its
+/// group or anyone else can write to.
+fn private_finding(path: &Path) -> degu_core::finding::Finding {
+    finalize_findings(
+        vec![FindingCandidate {
+            ecosystem: "test".to_string(),
+            path: path.to_path_buf(),
+            kind: FindingKind::PackageCache,
+            bytes_apparent: 6,
+            bytes_allocated: 4096,
+            age_days: None,
+            bytes_hardlinked: 0,
+            inodes: 3,
+            skipped: 0,
+            truncated: false,
+            unvisited_dirs: 0,
+            shared_writable_dirs: 0,
+            parent_grants_foreign_mutation: false,
+            protected_boundaries: 0,
+            protected_credential_boundaries: 0,
+            recovery: Recovery::Regenerable {
+                cost: RegenCost::Cheap,
+            },
+            ownership: Ownership::Standalone,
+            hazard: None,
+            rationale: "production fixture".to_string(),
+        }],
+        FindingSource::WellKnownRoot,
+    )
+    .pop()
+    .unwrap()
+}
+
+/// The scan saw a private tree, and a directory in it became group-writable
+/// before the clean ran. The clean leaves the tree where it was, with every
+/// mode as it found it, and says which directory changed. Once the directory
+/// is private again the same session stages the tree, so the refusal blocked
+/// nothing.
+#[test]
+fn changed_tree_stays_put() {
+    let (_temp, ctx) = context();
+    let external = tempfile::tempdir().unwrap();
+    let private = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(external.path(), private.clone()).unwrap();
+    let source_parent = external
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("source-parent");
+    let source = source_parent.join("root");
+    let child = source.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(child.join("payload"), b"sealed").unwrap();
+    for directory in [&source_parent, &source] {
+        std::fs::set_permissions(directory, private.clone()).unwrap();
+    }
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o770)).unwrap();
+
+    let plan = || {
+        CapturedCleanPlan::capture(
+            degu_core::plan::Plan::new(vec![private_finding(&source)], false).unwrap(),
+        )
+        .unwrap()
+    };
+    let store = SealWalStore::open_or_create_for_integration_test(
+        &ctx.xdg_state().join("degu/sealed-staging"),
+    )
+    .unwrap();
+    let (engine, startup) = SealedStagingEngine::open_for_integration_test(&store).unwrap();
+    let (ready, _) = engine
+        .recover_startup(startup, |_, _| {
+            Err(std::io::Error::other(
+                "empty recovery must not request anchors",
+            ))
+        })
+        .unwrap();
+    let lock = std::fs::File::create(ctx.xdg_state().join("degu/test-clean-lock")).unwrap();
+    let mut session = MutationSession {
+        lifecycle: Lifecycle::new(&ctx),
+        _mutation_lock: lock,
+        _trash_root_locks: super::storage::TrashRootLocks::unlocked(),
+        sealed_staging: Some(ActivatedReadyStagingEngine::from_ready_for_integration_test(ready)),
+        forward_clean: true,
+        authority_purged: std::collections::HashSet::new(),
+        _unsupported_legacy_lease: None,
+    };
+
+    let executed = session.execute_clean(&plan(), false, &|_| Ok(())).unwrap();
+    assert_eq!(executed.len(), 1);
+    let reason = executed[0].failure_reason().expect("the tree was staged");
+    assert_eq!(
+        reason,
+        "it changed after the scan, so it stays where it was: a directory in the tree is writable by its group or by others: child"
+    );
+    assert!(child.join("payload").is_file());
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&source_parent), 0o700);
+    assert_eq!(mode(&source), 0o700);
+    assert_eq!(mode(&child), 0o770);
+
+    std::fs::set_permissions(&child, private).unwrap();
+    let executed = session.execute_clean(&plan(), false, &|_| Ok(())).unwrap();
+    assert!(!executed[0].failed(), "{:?}", executed[0].failure_reason());
+    assert!(!source.exists());
+}
+
 #[test]
 fn production_clean_purge_consumes_authority_and_reaches_purged() {
     let (_temp, ctx) = context();

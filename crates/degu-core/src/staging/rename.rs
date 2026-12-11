@@ -122,9 +122,24 @@ pub(crate) struct PreparedRootBinding {
     source_parent_held: HeldLocalBackendEvidence,
     destination_parent_held: HeldLocalBackendEvidence,
     root_check_fd: OwnedFd,
+    refuse_shared_directories: bool,
 }
 
 impl PreparedRootBinding {
+    /// Refuse the tree, before any of its directories is sealed, when the walk
+    /// finds one its group or anyone else can write to.
+    ///
+    /// Sealing works from the deepest directory up, and rolling a seal back
+    /// reopens the directory through ancestors that must already be exclusive.
+    /// A staging killed partway leaves ancestors that are not sealed yet, so
+    /// with a group-writable one among them the rollback cannot reach what was
+    /// sealed below it. A caller whose scan already keeps such trees out asks
+    /// for the same answer here, where the tree may have changed since.
+    pub(crate) fn refusing_shared_directories(mut self) -> Self {
+        self.refuse_shared_directories = true;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         source_anchor: RecoveryFilesystemAnchor,
@@ -240,6 +255,7 @@ impl PreparedRootBinding {
             source_parent_held,
             destination_parent_held,
             root_check_fd,
+            refuse_shared_directories: false,
         })
     }
 
@@ -401,6 +417,13 @@ pub(crate) enum StagingRenameError {
     AppliedOutcomeNotDurable(#[source] AppendError),
     #[error("applied rename outcome is durable but StagedUnverified was not durable: {0}")]
     StagedStateNotDurable(#[source] AppendError),
+    /// Found by the walk before any directory in the tree was sealed. The path
+    /// is relative to the tree's root, and empty for the root itself.
+    #[error(
+        "a directory in the tree is writable by its group or by others: {}",
+        if .0.as_os_str().is_empty() { std::path::Path::new(".") } else { .0.as_path() }.display()
+    )]
+    SharedWritableDirectory(PathBuf),
     /// The WAL has too little room for this transaction beside what every
     /// settled entry already holds for the rest of its own life.
     #[error("the seal WAL needs {needed} bytes for this staging but has {available} to give")]
@@ -575,6 +598,13 @@ pub(crate) fn execute_prepared_rename<'a>(
             )
         },
     )?;
+    if binding.refuse_shared_directories
+        && let Some(directory) = collected_pre_seal.shared_writable_directory()
+    {
+        let directory = directory.to_path_buf();
+        let _ = sidecars.cleanup_unpublished(wal);
+        return Err(StagingRenameError::SharedWritableDirectory(directory));
+    }
     let directory_count = collected_pre_seal.directory_count();
     let directory_plan_build =
         sidecars.build_directory_plan_with_output(wal, transaction, directory_count, |emit| {

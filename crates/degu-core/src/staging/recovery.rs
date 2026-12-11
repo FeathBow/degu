@@ -3222,7 +3222,22 @@ fn open_directory_at(parent: &OwnedFd, name: &OsStr) -> Result<OwnedFd, Recovery
 /// Canonical filesystem identity used both when the staging transaction is
 /// created and when a crash-recovery anchor is certified. It is derived from
 /// the held mount's kernel fsid, never accepted from a pathname.
+///
+/// On macOS the fsid holds the device number the kernel gave the mount. Under
+/// [`crate::device::DeviceView::Volume`] the identity is the volume's number
+/// instead, in a form of its own so that it never reads as an fsid.
 pub(crate) fn held_filesystem_id(fd: &OwnedFd) -> Result<String, RecoveryRebindError> {
+    #[cfg(target_os = "macos")]
+    if crate::device::current() == crate::device::DeviceView::Volume {
+        let stat = rustix::fs::fstat(fd)
+            .map_err(io::Error::from)
+            .map_err(RecoveryRebindError::Io)?;
+        let volume = u64::try_from(stat.st_dev)
+            .ok()
+            .and_then(crate::device::volume_number)
+            .ok_or(RecoveryRebindError::StrongIdentityUnavailable)?;
+        return Ok(format!("volume-v1:{volume:016x}"));
+    }
     let statfs = rustix::fs::fstatfs(fd)
         .map_err(io::Error::from)
         .map_err(RecoveryRebindError::Io)?;
@@ -3266,7 +3281,9 @@ fn held_mount_key(fd: &OwnedFd) -> Result<u64, RecoveryRebindError> {
     let stat = rustix::fs::fstat(fd)
         .map_err(io::Error::from)
         .map_err(RecoveryRebindError::Io)?;
-    u64::try_from(stat.st_dev).map_err(|_| RecoveryRebindError::MountChanged)
+    u64::try_from(stat.st_dev)
+        .map(crate::device::recorded)
+        .map_err(|_| RecoveryRebindError::MountChanged)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -3303,6 +3320,23 @@ pub(crate) fn strong_identity_fd(
 pub(crate) fn strong_identity_fd(
     fd: &OwnedFd,
 ) -> Result<StrongObjectIdentity, RecoveryRebindError> {
+    identity_numbered(fd, |raw| Some(crate::device::recorded(raw)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn strong_identity_fd(
+    _fd: &OwnedFd,
+) -> Result<StrongObjectIdentity, RecoveryRebindError> {
+    Err(RecoveryRebindError::StrongIdentityUnavailable)
+}
+
+/// The identity of this object with `device` standing for its device and its
+/// mount, whichever view the thread is in.
+#[cfg(target_os = "macos")]
+fn identity_numbered(
+    fd: &OwnedFd,
+    device: impl FnOnce(u64) -> Option<u64>,
+) -> Result<StrongObjectIdentity, RecoveryRebindError> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `stat` is valid writable storage and fd remains owned for the call.
     if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
@@ -3315,8 +3349,10 @@ pub(crate) fn strong_identity_fd(
         u32::try_from(stat.st_birthtime_nsec)
             .map_err(|_| RecoveryRebindError::StrongIdentityUnavailable)?,
     )?;
-    let mount_id =
-        u64::try_from(stat.st_dev).map_err(|_| RecoveryRebindError::StrongIdentityUnavailable)?;
+    let mount_id = u64::try_from(stat.st_dev)
+        .ok()
+        .and_then(device)
+        .ok_or(RecoveryRebindError::StrongIdentityUnavailable)?;
     Ok(StrongObjectIdentity::new_with_mount(
         mount_id,
         stat.st_ino,
@@ -3325,93 +3361,37 @@ pub(crate) fn strong_identity_fd(
     ))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn strong_identity_fd(
-    _fd: &OwnedFd,
-) -> Result<StrongObjectIdentity, RecoveryRebindError> {
-    Err(RecoveryRebindError::StrongIdentityUnavailable)
-}
-
-/// Set in a device number that names a volume, and clear in every number the
-/// kernel hands out, so a record says which of the two it holds.
-pub(crate) const VOLUME_NUMBER_BIT: u64 = 1 << 63;
-
-/// The identity to write in a record that has to name this object again after
-/// the filesystem is mounted another time.
-///
-/// macOS numbers a device when it mounts it, so the number in
-/// [`strong_identity_fd`] can differ after a restart for a directory nobody
-/// touched. Here the device and the mount are a number made from the volume's
-/// UUID, which the volume keeps. Elsewhere this is `strong_identity_fd`.
+/// The identity with the kernel's own device number, for telling a record an
+/// earlier release wrote from one written under [`crate::device::DeviceView::Volume`].
+/// Off macOS the two are the same.
 #[cfg(target_os = "macos")]
-pub(crate) fn persistent_identity_fd(
+pub(crate) fn kernel_identity_fd(
     fd: &OwnedFd,
 ) -> Result<StrongObjectIdentity, RecoveryRebindError> {
-    let kernel = strong_identity_fd(fd)?;
-    let volume = volume_number(fd)?;
-    Ok(StrongObjectIdentity::new_with_mount(
-        volume,
-        kernel.inode(),
-        kernel.incarnation(),
-        volume,
-    ))
+    identity_numbered(fd, Some)
+}
+
+/// The identity with the volume's number, which a new record holds and which
+/// is the same at every mount. Fails where the volume has none.
+#[cfg(target_os = "macos")]
+pub(crate) fn volume_identity_fd(
+    fd: &OwnedFd,
+) -> Result<StrongObjectIdentity, RecoveryRebindError> {
+    identity_numbered(fd, crate::device::volume_number)
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn persistent_identity_fd(
+pub(crate) fn kernel_identity_fd(
     fd: &OwnedFd,
 ) -> Result<StrongObjectIdentity, RecoveryRebindError> {
     strong_identity_fd(fd)
 }
 
-/// A number for the volume holding this object, the same at every mount.
-#[cfg(target_os = "macos")]
-fn volume_number(fd: &OwnedFd) -> Result<u64, RecoveryRebindError> {
-    use sha2::{Digest, Sha256};
-    const UUID_BYTES: usize = 16;
-    /// The kernel writes the length of what it returns, then the attribute.
-    #[repr(C)]
-    struct VolumeUuid {
-        length: u32,
-        uuid: [u8; UUID_BYTES],
-    }
-    let request = libc::attrlist {
-        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
-        reserved: 0,
-        commonattr: 0,
-        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
-        dirattr: 0,
-        fileattr: 0,
-        forkattr: 0,
-    };
-    let mut reply = VolumeUuid {
-        length: 0,
-        uuid: [0; UUID_BYTES],
-    };
-    // SAFETY: the request and the reply are live for the call, the reply is
-    // plain bytes of the stated size, and the descriptor stays owned.
-    let status = unsafe {
-        libc::fgetattrlist(
-            fd.as_raw_fd(),
-            std::ptr::from_ref(&request).cast_mut().cast(),
-            std::ptr::from_mut(&mut reply).cast(),
-            std::mem::size_of::<VolumeUuid>(),
-            0,
-        )
-    };
-    if status != 0 {
-        return Err(RecoveryRebindError::Io(io::Error::last_os_error()));
-    }
-    if reply.length as usize != std::mem::size_of::<VolumeUuid>() || reply.uuid == [0; UUID_BYTES] {
-        return Err(RecoveryRebindError::StrongIdentityUnavailable);
-    }
-    let mut digest = Sha256::new();
-    digest.update(b"degu-volume-number-v1\0");
-    digest.update(reply.uuid);
-    let digest = digest.finalize();
-    let mut number = [0_u8; 8];
-    number.copy_from_slice(&digest[..8]);
-    Ok(u64::from_be_bytes(number) | VOLUME_NUMBER_BIT)
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn volume_identity_fd(
+    fd: &OwnedFd,
+) -> Result<StrongObjectIdentity, RecoveryRebindError> {
+    strong_identity_fd(fd)
 }
 
 fn timestamp_incarnation(seconds: i64, nanos: u32) -> Result<u64, RecoveryRebindError> {

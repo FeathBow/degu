@@ -744,6 +744,61 @@ fn no_anchor_for_test() -> StoreActivationError {
     }
 }
 
+/// Which numbers the current account's records hold for a device.
+///
+/// A command enters this view before it reads or writes any record. An
+/// account whose anchor was claimed by an earlier release holds the kernel's
+/// numbers throughout, and goes on being read and written that way; any other
+/// account, including one with no anchor yet, holds volume numbers. Nothing is
+/// locked or changed to find out, and an anchor that cannot be read counts as
+/// holding none: whatever is wrong with it is reported by the command itself.
+pub fn current_euid_device_view() -> crate::device::DeviceView {
+    if cfg!(not(target_os = "macos")) {
+        return crate::device::DeviceView::Volume;
+    }
+    #[cfg(feature = "integration-test-anchor")]
+    if std::env::var_os(INTEGRATION_TEST_NO_ANCHOR_ENV).is_some() {
+        return crate::device::DeviceView::Volume;
+    }
+    #[cfg(feature = "integration-test-anchor")]
+    if let Some(path) = std::env::var_os(INTEGRATION_TEST_ANCHOR_ENV) {
+        return device_view_of(&[ActivationAnchorLocator {
+            path: PathBuf::from(path),
+            kind: AnchorKind::IntegrationTest,
+        }]);
+    }
+    let locators = [
+        ActivationAnchorLocator::for_current_euid(),
+        ActivationAnchorLocator::for_current_euid_self(),
+    ];
+    device_view_of(&locators.into_iter().flatten().collect::<Vec<_>>())
+}
+
+pub(super) fn device_view_of(locators: &[ActivationAnchorLocator]) -> crate::device::DeviceView {
+    let holds_kernel_numbers = |locator: &ActivationAnchorLocator| {
+        let Ok(authority) = open_activation_anchor_with(locator, AnchorAccess::ReadOnly) else {
+            return false;
+        };
+        let claim = read_optional_authority(&authority)
+            .ok()
+            .flatten()
+            .map(|claim| claim.selected_identity);
+        let prepare = read_optional_prepare(&authority)
+            .ok()
+            .flatten()
+            .map(|prepare| prepare.authority_identity);
+        [claim, prepare]
+            .into_iter()
+            .flatten()
+            .any(|identity| identity.device() & crate::device::VOLUME_NUMBER_BIT == 0)
+    };
+    if locators.iter().any(holds_kernel_numbers) {
+        crate::device::DeviceView::Kernel
+    } else {
+        crate::device::DeviceView::Volume
+    }
+}
+
 pub(super) fn production_authority_selection() -> Result<AuthoritySelection, StoreActivationError> {
     production_authority_selection_with(AnchorAccess::Exclusive)
 }

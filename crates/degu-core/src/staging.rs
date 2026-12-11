@@ -242,12 +242,21 @@ pub fn probe_forward_directory_identity(
             return ForwardDirectoryIdentityProbe::Uncertain(io::Error::from(error).to_string());
         }
     };
+    // The expected identity comes from a record, so the device is the number
+    // a record holds for it.
     #[allow(
         clippy::unnecessary_cast,
-        reason = "st_dev is u64 on Linux and i32 on macOS"
+        reason = "st_ino is u64 on both platforms but typed differently"
     )]
     let observed = match rustix::fs::fstat(&fd) {
-        Ok(stat) => (stat.st_dev as u64, stat.st_ino as u64),
+        Ok(stat) => match crate::device::recorded_dev(stat.st_dev) {
+            Some(device) => (device, stat.st_ino as u64),
+            None => {
+                return ForwardDirectoryIdentityProbe::Uncertain(
+                    "the device number is not valid".to_owned(),
+                );
+            }
+        },
         Err(error) => {
             return ForwardDirectoryIdentityProbe::Uncertain(io::Error::from(error).to_string());
         }

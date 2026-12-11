@@ -848,6 +848,8 @@ impl TreeSidecarStore {
         validate_entry_binding(&self.directory, &wal, &wal_path)
             .map_err(TreeSidecarError::StoreBinding)?;
         let stat = rustix::fs::fstat(&wal).map_err(|error| io_error(&wal_path, error.into()))?;
+        // Compared only with the lease's own look at the same file in this
+        // run, so the kernel's number is the one both sides hold.
         #[cfg(target_vendor = "apple")]
         let device = u64::try_from(stat.st_dev)
             .map_err(|_| unsafe_file(&wal_path, "WAL device identity is invalid"))?;
@@ -1117,11 +1119,8 @@ fn validate_file<Fd: AsFd>(
             "sidecar backend does not match its store",
         ));
     }
-    #[cfg(target_vendor = "apple")]
-    let device = u64::try_from(opened.st_dev)
-        .map_err(|_| unsafe_file(path, "sidecar device identity is invalid"))?;
-    #[cfg(not(target_vendor = "apple"))]
-    let device = opened.st_dev;
+    let device = crate::device::recorded_dev(opened.st_dev)
+        .ok_or_else(|| unsafe_file(path, "sidecar device identity is invalid"))?;
     if device != expected_device {
         return Err(unsafe_file(path, "sidecar device does not match its store"));
     }

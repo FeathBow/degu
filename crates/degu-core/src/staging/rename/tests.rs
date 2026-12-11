@@ -4494,6 +4494,57 @@ fn shared_directory_refused() {
         .unwrap();
 }
 
+/// An account whose records hold the kernel's device numbers stages and
+/// undoes under that view as it always did. On macOS the same entry does not
+/// answer under the volume view, where the device has another number, and it
+/// is still there to undo once the account's own view is back.
+#[test]
+fn views_do_not_mix() {
+    use crate::device::{DeviceView, enter};
+    let kernel = enter(DeviceView::Kernel);
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    set_mode(&fixture.source_parent, 0o700);
+    let request = || {
+        fixture
+            .forward_request("root", "staged")
+            .with_production_association(ProductionAssociation::new("group".into()).unwrap())
+            .with_recovery_anchor(fixture.base.clone())
+    };
+    let mut ready = fixture.ready_engine();
+    let first = TransactionId([0x74; 16]);
+    ready.stage_to_verified_commit(first, request()).unwrap();
+    let token = ready.verified_undo_token(first, "group").unwrap();
+    ready
+        .undo_verified(token, verified_undo_request(&fixture))
+        .unwrap();
+    assert!(fixture.source_root.join("child/data").is_file());
+
+    let second = TransactionId([0x75; 16]);
+    ready.stage_to_verified_commit(second, request()).unwrap();
+    drop(kernel);
+    #[cfg(target_os = "macos")]
+    {
+        let refused = ready
+            .verified_undo_token(second, "group")
+            .ok_or_else(|| "no token".to_owned())
+            .and_then(|token| {
+                ready
+                    .undo_verified(token, verified_undo_request(&fixture))
+                    .map_err(|error| error.to_string())
+            });
+        assert!(refused.is_err(), "the entry answered under another view");
+        assert!(!fixture.source_root.exists());
+    }
+    let _kernel = enter(DeviceView::Kernel);
+    let token = ready.verified_undo_token(second, "group").unwrap();
+    ready
+        .undo_verified(token, verified_undo_request(&fixture))
+        .unwrap();
+    assert!(fixture.source_root.join("child/data").is_file());
+}
+
 /// Given exactly the room admission asks for, a staging transaction commits
 /// and its entry is then undone, every frame of it inside the limit. One byte
 /// less and it never seals a directory: it is refused and rolled back at once.

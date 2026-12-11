@@ -1155,7 +1155,8 @@ fn inspect_held_fd(
         owner_uid: stat.st_uid,
         group_gid: stat.st_gid,
         mode: stat.st_mode as u32 & 0o7777,
-        device: raw_dev_u64(stat.st_dev).ok_or(LocalModeRevalidationFailure::IdentityChanged)?,
+        device: crate::device::recorded_dev(stat.st_dev)
+            .ok_or(LocalModeRevalidationFailure::IdentityChanged)?,
         inode: stat.st_ino as u64,
         file_type: VerifiedLocalFileType::Directory,
         effective_uid: rustix::process::geteuid().as_raw(),
@@ -1184,14 +1185,16 @@ fn inspect_held_fd(
         return Err(LocalModeRevalidationFailure::NotDirectory);
     }
     checked_acl(fd.as_raw_fd())?;
-    let mount_id = raw_dev_u64(stat.st_dev).ok_or(LocalModeRevalidationFailure::MountChanged)?;
+    let mount_id = crate::device::recorded_dev(stat.st_dev)
+        .ok_or(LocalModeRevalidationFailure::MountChanged)?;
     Ok(VerifiedLocalModeSnapshot {
         backend,
         mount_id,
         owner_uid: stat.st_uid,
         group_gid: stat.st_gid,
         mode: stat.st_mode as u32 & 0o7777,
-        device: raw_dev_u64(stat.st_dev).ok_or(LocalModeRevalidationFailure::IdentityChanged)?,
+        device: crate::device::recorded_dev(stat.st_dev)
+            .ok_or(LocalModeRevalidationFailure::IdentityChanged)?,
         inode: stat.st_ino as u64,
         file_type: VerifiedLocalFileType::Directory,
         effective_uid: rustix::process::geteuid().as_raw(),
@@ -1277,7 +1280,8 @@ pub fn certify_held_fd(fd: OwnedFd) -> Result<HeldLocalBackendEvidence, Certific
         .collect::<Vec<_>>();
     let backend = certify_macos_filesystem_name(&filesystem_name)?;
     let stat = rustix::fs::fstat(&fd).map_err(|_| CertificationError::InspectionFailed)?;
-    let mount_id = raw_dev_u64(stat.st_dev).ok_or(CertificationError::InspectionFailed)?;
+    let mount_id =
+        crate::device::recorded_dev(stat.st_dev).ok_or(CertificationError::InspectionFailed)?;
     finish_certification(fd, backend, mount_id)
 }
 
@@ -1311,9 +1315,12 @@ fn finish_certification(
         group_gid: stat.st_gid,
         mode: stat.st_mode as u32 & 0o7777,
         mode_verified: true,
-        // Preserve the kernel's raw st_dev value; do not invent a packed
-        // major/minor encoding which would disagree with MetadataExt::dev.
-        device: raw_dev_u64(stat.st_dev).ok_or(CertificationError::InspectionFailed)?,
+        // Start from the kernel's raw st_dev value, never a packed
+        // major/minor encoding, so that the same device gets the same
+        // number as one taken from MetadataExt::dev and passed through
+        // `device::recorded`.
+        device: crate::device::recorded_dev(stat.st_dev)
+            .ok_or(CertificationError::InspectionFailed)?,
         inode: stat.st_ino as u64,
         effective_uid,
         effective_groups,
@@ -1471,16 +1478,6 @@ fn probe_acl(fd: RawFd) -> AclProbe {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn probe_acl(_fd: RawFd) -> AclProbe {
     AclProbe::Unknown
-}
-
-#[cfg(target_vendor = "apple")]
-fn raw_dev_u64(device: i32) -> Option<u64> {
-    u64::try_from(device).ok()
-}
-
-#[cfg(not(target_vendor = "apple"))]
-fn raw_dev_u64(device: u64) -> Option<u64> {
-    Some(device)
 }
 
 #[cfg(target_vendor = "apple")]
@@ -1915,7 +1912,7 @@ mod tests {
                 );
                 assert_eq!(
                     evidence.device(),
-                    std::fs::metadata(temp.path()).unwrap().dev()
+                    crate::device::recorded(std::fs::metadata(temp.path()).unwrap().dev())
                 );
                 assert!(matches!(
                     evidence.backend(),

@@ -21,6 +21,7 @@
 
 use crate::backend::roles::{ActivationAnchorBackend, WalStoreBackend};
 use crate::backend::{CertificationError, CertifiedLocalBackend, require_held_fd_acl_absent};
+use crate::device::VOLUME_NUMBER_BIT;
 use crate::seal::store::{
     SealWalStore, StoreError, open_authenticated_parent,
     probe_store_parent_backend_for_activation_support, validate_directory,
@@ -29,7 +30,7 @@ use crate::seal::wal::{
     ExclusiveFileLock, RecoveryLockError, StagingTransactionMetadata, StrongObjectIdentity,
     TransactionId,
 };
-use crate::staging::recovery::{VOLUME_NUMBER_BIT, persistent_identity_fd, strong_identity_fd};
+use crate::staging::recovery::{kernel_identity_fd, volume_identity_fd};
 use crate::staging::{
     ReadyStagingEngine, SealedStagingEngine, StagingEngineError, StartupRecoveryAnchors,
     StartupRecoveryError, StartupRecoveryReport, StartupRecoverySummary,
@@ -80,9 +81,9 @@ pub use selection::{
     ActivationAuthorityMode, AuthorityClaimPublicationState, CurrentEuidAuthorityReadiness,
     CurrentEuidInspection, SelfAuthorityInitializationError, SelfAuthorityInitializationOutcome,
     SelfAuthorityInitializationPostProvisionError, SessionRoute, WalRoomInspectionError,
-    activate_current_euid_store, check_current_euid_mutation_readiness, current_euid_route,
-    current_euid_system_authority, current_euid_wal_room, initialize_current_euid_self_authority,
-    inspect_euid_authority,
+    activate_current_euid_store, check_current_euid_mutation_readiness, current_euid_device_view,
+    current_euid_route, current_euid_system_authority, current_euid_wal_room,
+    initialize_current_euid_self_authority, inspect_euid_authority,
 };
 #[cfg(test)]
 use selection::{
@@ -577,7 +578,7 @@ fn activate_or_resume_with_authorities(
                 authority_identity: authority.persistent,
                 authority_backend: authority.backend,
                 store_locator: desired_store.to_path_buf(),
-                store_identity: persistent_identity_fd(store.directory_fd())
+                store_identity: volume_identity_fd(store.directory_fd())
                     .map_err(|_| StoreActivationError::Identity)?,
                 store_backend: store.certified_backend(),
             };
@@ -768,7 +769,7 @@ fn classify_store_binding(
     store: &SealWalStore,
     prepare: &PrepareRecord,
 ) -> Result<bool, StoreActivationError> {
-    let named = [persistent_identity_fd, strong_identity_fd]
+    let named = [volume_identity_fd, kernel_identity_fd]
         .into_iter()
         .map(|identity| identity(store.directory_fd()))
         .collect::<Result<Vec<_>, _>>()
@@ -1094,9 +1095,8 @@ fn open_activation_anchor_with(
         ));
     }
     validate_directory(&directory, authority_path).map_err(StoreActivationError::UnsafeAnchor)?;
-    let identity = strong_identity_fd(&directory).map_err(|_| StoreActivationError::Identity)?;
-    let persistent =
-        persistent_identity_fd(&directory).map_err(|_| StoreActivationError::Identity)?;
+    let identity = kernel_identity_fd(&directory).map_err(|_| StoreActivationError::Identity)?;
+    let persistent = volume_identity_fd(&directory).map_err(|_| StoreActivationError::Identity)?;
     let backend = ActivationAnchorBackend::certified_local(
         crate::backend::certify_held_fd_backend(&directory)
             .map_err(StoreActivationError::Backend)?,
@@ -1157,7 +1157,7 @@ fn validate_activation_anchor_binding(
     validate_directory(directory, path).map_err(StoreActivationError::UnsafeAnchor)?;
     let backend = crate::backend::certify_held_fd_backend(directory)
         .map_err(StoreActivationError::Backend)?;
-    let identity = strong_identity_fd(directory).map_err(|_| StoreActivationError::Identity)?;
+    let identity = kernel_identity_fd(directory).map_err(|_| StoreActivationError::Identity)?;
     if backend != expected_backend.local_backend() || identity != expected_identity {
         return Err(unsafe_anchor(
             path,
